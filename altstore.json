@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.13",
+          "buildVersion": "26",
+          "date": "2026-12-18T13:33:25Z",
+          "localizedDescription": "修复 Telegram 后台直下定位失败，连接数设置新增 Telegram：\n\n- 粘贴频道消息链接后台直下时报「没定位到消息」：网页版里频道消息的内部编号带偏移编码，之前按链接里的原始编号找气泡永远找不到。现在两种编号都认，相册里的单条也能定位；手动打开页面时定位成功/失败的提示也随之准确，不再误报没定位到。\n- 定位超时文案改为如实说明页面可能没加载到这条，不再武断提示可能已被删除；定位期间会自动补触发跳转加载，打开媒体的超时单独计时。\n- 设置「连接数（按平台）」新增 Telegram（默认 8 条）：脚本分段下载改为按这个数并行拉取分段，后台直下和手动页面下载都生效；改完重新打开 Telegram 页或重新粘贴链接生效。调低可减少并发，遇到频繁失败时可试。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.13/Cloudn-v1.4.13.ipa",
+          "size": 9153820,
+          "sha256": "138fcd9fca0b325ee9cf6482ae817fd3f4ff86fd8d2a5f9cbf1641293bec094e",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.12",
           "buildVersion": "25",
           "date": "2026-12-18T13:10:54Z",
