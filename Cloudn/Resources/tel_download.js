@@ -823,16 +823,19 @@
     );
     if (!mediaAspecter || !mediaButtons) return;
 
-    // Restore only identified download controls. Other hidden actions may be
-    // unavailable for this media and should remain under Telegram's control.
-    for (const button of getWebKDownloadButtons(mediaButtons)) {
-      if (!button.disabled && button.getAttribute("aria-disabled") !== "true") {
-        button.classList.remove("hide");
-      }
-    }
-
+    // Cloudn fork fix: in restrict-saving (noforwards) channels WebK hides the
+    // direct download button and leaves only menu toggles (the vertical
+    // three-dot / quality-options menu), whose menu offers no save action.
+    // Unhiding the native button does not help: its handler still refuses.
+    // So a hidden native download button is the restricted signal — do not
+    // unhide it and do not count it (or any menu toggle) as a usable native
+    // download; fall through and add our own button below instead.
     // Recognize native downloads by their purpose, not their font code point.
-    const nativeDownloadButtons = getWebKDownloadButtons(mediaButtons).filter(isUsableDownloadButton);
+    const nativeDownloadButtons = getWebKDownloadButtons(mediaButtons).filter(
+      (button) => isUsableDownloadButton(button) && !button.matches(
+        '.quality-download-options-button-menu, .btn-menu-toggle, [aria-haspopup="menu"], [aria-haspopup="true"]'
+      )
+    );
     if (nativeDownloadButtons.length > 0) {
       mediaButtons.querySelectorAll("button.tel-download").forEach((button) => {
         button.remove();
@@ -862,6 +865,18 @@
         localizeDownloadButton(downloadButton);
         downloadButton.onclick = downloadCurrentWebKMedia;
         brControls?.prepend(downloadButton);
+      }
+      // Cloudn fork fix: with no usable native download (restricted media)
+      // also put the button in the topbar, next to the three-dot menu the
+      // user actually taps; bottom controls auto-hide and are easy to miss.
+      if (!hasDownloadButton) {
+        const downloadButton = document.createElement("button");
+        downloadButton.className = "btn-icon tgico-download tel-download";
+        downloadButton.innerHTML = createWebKDownloadIcon(true);
+        downloadButton.setAttribute("type", "button");
+        localizeDownloadButton(downloadButton);
+        downloadButton.onclick = downloadCurrentWebKMedia;
+        mediaButtons.prepend(downloadButton);
       }
     } else if (
       mediaAspecter.querySelector("video") &&

@@ -1231,8 +1231,11 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         // aspecter 层有时盖住顶栏，菜单看得见点不动。只动层级，不拦事件。
         try {
           var style = document.createElement('style');
-          style.textContent = '.media-viewer-topbar, #MediaViewer .MediaViewerHeader { position: relative !important; z-index: 9999 !important; pointer-events: auto !important; }'
-            + '.media-viewer-topbar button, .media-viewer-buttons button { pointer-events: auto !important; }';
+          // 不强制 position:relative（顶栏原本 absolute，改了会错位）；
+          // 菜单弹层 .btn-menu 也抬高，免得三点菜单打开在媒体层下面看不见
+          style.textContent = '.media-viewer-topbar, #MediaViewer .MediaViewerHeader { z-index: 9999 !important; pointer-events: auto !important; }'
+            + '.media-viewer-topbar button, .media-viewer-buttons button { pointer-events: auto !important; }'
+            + '.media-viewer-whole .btn-menu, .media-viewer-topbar .btn-menu { z-index: 10000 !important; pointer-events: auto !important; }';
           (document.head || document.documentElement).appendChild(style);
         } catch (e) {}
         var allowed = new WeakSet();
