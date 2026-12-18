@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.8",
+          "buildVersion": "21",
+          "date": "2026-12-18T11:16:11Z",
+          "localizedDescription": "修复 v1.4.7 点「清理网页缓存」闪退：清理改回主线程执行（网页数据接口只能在主线程调用），清理超时有明确提示，缓存大小估算加了上限保护。清理仍保留登录状态，不影响下载列表。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.8/Cloudn-v1.4.8.ipa",
+          "size": 9112877,
+          "sha256": "7230bd1d8b22d7a9650453eedd2f392961e349506bc1867523ce7bde4635cce0",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.7",
           "buildVersion": "20",
           "date": "2026-12-18T10:57:18Z",
