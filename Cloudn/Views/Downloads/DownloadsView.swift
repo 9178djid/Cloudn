@@ -22,6 +22,8 @@ struct DownloadsView: View {
     @State private var debugging: DownloadItem?
     /// 已完成任务的文件信息（长按菜单用），按任务缓存，列表刷新时不查磁盘
     @State private var fileFacts = FileFactsCache()
+    /// Telegram 后台直下失败后，兜底打开页面手动下的链接
+    @State private var telegramManualURL: String?
 
     enum Filter: String, CaseIterable, Identifiable {
         case all = "全部", active = "进行中", done = "已完成", failed = "失败"
@@ -191,9 +193,46 @@ struct DownloadsView: View {
         } label: { Label("删除这一组", glyph: .trash) }
     }
 
+    /// Telegram 后台直下进度 / 失败卡片（不打开页面，进度只在这里看）
+    private var telegramBackgroundCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if app.telegramBackground.running {
+                HStack(spacing: 8) {
+                    Spinner(size: 14)
+                    Text(app.telegramBackground.status ?? "正在下载 Telegram 媒体…")
+                        .font(.subheadline).foregroundStyle(Color.ink).lineLimit(2)
+                    Spacer(minLength: 8)
+                    Button("取消") { app.telegramBackground.cancel() }
+                        .font(.subheadline.weight(.semibold))
+                        .buttonStyle(TextLinkButtonStyle())
+                }
+            } else if let failure = app.telegramBackground.failure {
+                Text(failure.message).font(.subheadline).foregroundStyle(Color.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 16) {
+                    Button("打开页面手动下") {
+                        telegramManualURL = failure.url
+                        app.telegramBackground.dismissFailure()
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(TextLinkButtonStyle())
+                    Button("关闭") { app.telegramBackground.dismissFailure() }
+                        .font(.subheadline)
+                        .buttonStyle(TextLinkButtonStyle())
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if app.telegramBackground.running || app.telegramBackground.failure != nil {
+                    telegramBackgroundCard.plainListRow(top: 4, bottom: 6)
+                }
                 if !app.downloads.items.isEmpty {
                     SummaryCard(items: app.downloads.items, sampler: speed)
                         .plainListRow(top: 4, bottom: 6)
@@ -231,6 +270,8 @@ struct DownloadsView: View {
             .readableWidth()
             .background(Color.paper)
             .navigationTitle("下载")
+            .fullScreenCover(item: Binding(get: { telegramManualURL.map { TelegramManualTarget(url: $0) } },
+                                           set: { telegramManualURL = $0?.url })) { SnifferView(url: $0.url) }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if selecting {
@@ -861,4 +902,10 @@ struct DownloadRow: View {
         if case .dash = item.request.kind { return ByteFormat.string(item.receivedBytes) }
         return "\(ByteFormat.string(item.receivedBytes)) / \(ByteFormat.string(item.totalBytes))"
     }
+}
+
+
+private struct TelegramManualTarget: Identifiable {
+    let url: String
+    var id: String { url }
 }

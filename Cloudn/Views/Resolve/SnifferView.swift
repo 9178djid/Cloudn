@@ -483,7 +483,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// 原链接指向的会话（公开频道名 / 私密频道数字 ID），直达网页版对应会话
     @ObservationIgnored private let telegramPeer: TelegramPeer?
     /// 原链接里的消息编号：页面登录后注入原 t.me 链接锚点触发网页版内部链接处理，定位到这条
-    @ObservationIgnored private let telegramMessageID: String?
+    /// 后台直下要按编号在页面里找气泡，故不设 private
+    @ObservationIgnored let telegramMessageID: String?
     /// 原 t.me 消息链接（规范形式）：注入页面点击，WebK 走 InternalLinkProcessor 的
     /// processMessageLink / PRIVATE_POST，Web A 走 deepLinkParser，都带消息编号导航
     @ObservationIgnored private let telegramMessageURL: String?
@@ -659,6 +660,11 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         default:
             return nil
         }
+    }
+
+    /// 是否带消息编号的 Telegram 链接（后台直下入口）；纯频道/邀请链接返回 false，走打开页面浏览
+    static func isTelegramMessageLink(_ raw: String) -> Bool {
+        telegramEntry(for: raw)?.messageID != nil
     }
 
     /// 在 K / A 两版之间切换（某一版白屏或下载按钮不出现时换另一版）
@@ -1461,6 +1467,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       function status(message, error){
         try { handler.postMessage({type: 'status', message: message, error: !!error}); } catch (e) {}
       }
+      // 后台直下的兜底保存入口（查看器/脚本按钮都不可用时直接存媒体源地址）
+      window.__cloudnSaveURL = saveFromURL;
       // 脚本若发现 showSaveFilePicker 会走文件句柄直写，绕过 bridge 落不了盘；
       // WKWebView 里本来就没有，仍明确摘掉，强制走 blob + a[download] 路径
       try { window.showSaveFilePicker = undefined; } catch (e) {}

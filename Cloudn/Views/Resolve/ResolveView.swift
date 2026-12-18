@@ -451,7 +451,8 @@ struct ResolveView: View {
         case .github(.file): return "GitHub 文件 · 直接下载"
         case .github(.account(let owner)): return "GitHub · \(owner) 的仓库"
         case .github: return "GitHub 仓库"
-        case .direct: return "链接 · 直接下载或网页嗅探"
+        case .direct(let url):
+            return SnifferBrowser.isTelegramMessageLink(url) ? "Telegram 消息 · 直接下载到下载列表" : "链接 · 直接下载或网页嗅探"
         case .magnet(let m): return m.displayName.isEmpty ? "磁力链接" : "磁力链接 · " + m.displayName
         case nil:
             guard isKouling else { return "没有识别到链接" }
@@ -840,7 +841,15 @@ struct ResolveView: View {
         case .magnet(let magnet):
             torrentTarget = TorrentTarget(magnet: magnet)
         case .direct(let url):
-            if Self.mayBeWebPage(url) {
+            if SnifferBrowser.isTelegramMessageLink(url) {
+                // 不打开 Telegram 页面：隐藏网页版后台自动下载，进度在下载列表顶部
+                app.bookmarks.record(title: url, text: input, source: "Telegram")
+                app.telegramBackground.start(url: url, downloads: app.downloads) { message, isError in
+                    app.show(message, error: isError)
+                }
+                input = ""
+                app.selectedTab = .downloads
+            } else if Self.mayBeWebPage(url) {
                 run {
                     if try await Self.isWebPage(url) {
                         sniffTarget = SniffTarget(url: url)

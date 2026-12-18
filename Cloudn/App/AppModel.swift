@@ -42,6 +42,8 @@ final class AppModel {
     var availableUpdate: AppRelease?
     /// 批量解析下载任务（合集 / 多链接）；离开页面也继续
     var batchJobs: [BatchJob] = []
+    /// Telegram 消息链接后台直下（隐藏网页版自动下载，不打开页面）
+    let telegramBackground = TelegramBackgroundDownloader()
 
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// 后台时间快用完前提前暂停前台任务的计时

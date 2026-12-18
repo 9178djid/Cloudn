@@ -208,8 +208,18 @@
       return false;
     }
     const style = getComputedStyle(button);
-    return style.visibility !== "hidden" && style.visibility !== "collapse" &&
-      button.getClientRects().length > 0;
+    if (style.visibility === "hidden" || style.visibility === "collapse" ||
+        style.opacity === "0" || style.display === "none") {
+      return false;
+    }
+    // Cloudn fork fix: a native button can exist in the topbar yet be
+    // invisible/off-screen (auto-hidden toolbar); counting it as usable
+    // suppresses our own button and leaves the user with no download entry
+    // (v1.4.11 screenshot: only the three-dot menu was visible).
+    const rect = button.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 &&
+      rect.right > 0 && rect.left < window.innerWidth &&
+      rect.bottom > 0 && rect.top < window.innerHeight;
   };
   let webKDownloadGlyph = "";
   const createWebKDownloadIcon = (buttonIcon = false) =>
@@ -670,6 +680,10 @@
     if (videoUrl) tel_download_video(videoUrl);
     else if (imageUrl) tel_download_image(imageUrl);
   };
+
+  // Cloudn fork hook: background auto-download triggers the same path as
+  // tapping our button, without depending on any button being visible.
+  window.__cloudnTelDownloadCurrent = downloadCurrentWebKMedia;
 
   logger.info("Initialized");
 
