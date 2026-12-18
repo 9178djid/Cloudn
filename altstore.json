@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.12",
+          "buildVersion": "25",
+          "date": "2026-12-18T13:10:54Z",
+          "localizedDescription": "Telegram 消息链接直接下载，不再打开页面：\n\n- 粘贴 t.me 频道/消息编号链接后，不进 Telegram 页面，应用在后台用已登录的网页版会话自动定位消息、打开媒体并下载，文件直接出现在下载列表，进度在下载列表顶部显示，可取消。限制保存与未限制的内容都支持；相册只下链接指向的那条。\n- 未登录、定位不到、下载失败时会明确提示，并提供「打开页面手动下」兜底；纯频道链接仍打开页面浏览，手动路径保留。\n- 修复查看器顶栏下载按钮有时不出现：官方按钮存在但不可见时不再误判为可用，脚本按钮会正常加回。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.12/Cloudn-v1.4.12.ipa",
+          "size": 9150759,
+          "sha256": "0807e35aefc0a9aac5fc30a4590099cde1d30fcefe3c3ac7f7d7046139fe022b",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.11",
           "buildVersion": "24",
           "date": "2026-12-18T12:34:46Z",
