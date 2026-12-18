@@ -81,13 +81,26 @@ struct SnifferView: View {
             SnifferWebView(browser: browser)
                 .ignoresSafeArea(edges: .bottom)
                 .overlay { if let error = browser.loadError { loadErrorCard(error) } }
+                .overlay { if browser.telegramMode && browser.telegramBlank && browser.loadError == nil { telegramBlankCard } }
+                .overlay(alignment: .top) {
+                    if browser.telegramMode && browser.loading && !browser.telegramBlank {
+                        HStack(spacing: 8) {
+                            Spinner(size: 14)
+                            Text("正在打开 Telegram 网页版…").font(.footnote).foregroundStyle(Color.ink2)
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(.bar, in: Capsule())
+                        .padding(.top, 10)
+                    }
+                }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 0) {
+                        if browser.telegramMode { telegramBar }
                         if browser.mseDetected || browser.recording { recordBar }
                         bottomBar
                     }
                 }
-                .navigationTitle(browser.title.isEmpty ? "网页嗅探" : browser.title)
+                .navigationTitle(browser.telegramMode ? "Telegram 下载" : (browser.title.isEmpty ? "网页嗅探" : browser.title))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -96,6 +109,11 @@ struct SnifferView: View {
                     ToolbarItem(placement: .primaryAction) {
                         Menu {
                             Button { browser.retry() } label: { Label("刷新", glyph: .refresh) }
+                            if browser.telegramMode {
+                                Button { browser.switchTelegramVersion() } label: {
+                                    Label(browser.telegramVersionA ? "切换到 K 版" : "切换到 A 版", glyph: .refresh)
+                                }
+                            }
                             Button {
                                 Clipboard.copy(browser.currentURL)
                                 app.show("已复制网页地址")
@@ -114,8 +132,52 @@ struct SnifferView: View {
         }
         // 第一次发现媒体时轻提示一下（底部按钮由灰变亮）
         .sensoryFeedback(.success, trigger: browser.medias.isEmpty) { wasEmpty, isEmpty in wasEmpty && !isEmpty }
+        .onAppear {
+            // Telegram 脚本下载好的文件经这里登记进下载列表（浏览器本身不持有 DownloadStore）
+            browser.onTelegramFile = { url, name in
+                _ = try await app.downloads.importLocalFile(url, name: name, source: "Telegram", page: browser.currentURL)
+            }
+            browser.onTelegramEvent = { message, isError in app.show(message, error: isError) }
+        }
         // 关掉嗅探页时还在录制：丢弃（正在保存的不受影响），并彻底停掉网页与后台探测
         .onDisappear { browser.shutdown() }
+    }
+
+    /// Telegram 模式提示条：状态 / 操作提示 + A/K 版切换
+    private var telegramBar: some View {
+        HStack(spacing: 10) {
+            Text(browser.telegramStatus ?? browser.telegramHint)
+                .font(.footnote)
+                .foregroundStyle(Color.ink2)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            Button(browser.telegramVersionA ? "K 版" : "A 版") { browser.switchTelegramVersion() }
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(Color.clayInk)
+                .accessibilityLabel(browser.telegramVersionA ? "切换到 Telegram K 版" : "切换到 Telegram A 版")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    /// Telegram 页面加载完仍是空白（代理没走通 / webk 在内嵌浏览器里起不来）：
+    /// 说明可能原因，给刷新和换 A 版两个出路，不让用户对着白屏猜
+    private var telegramBlankCard: some View {
+        ZStack {
+            Color.paper.ignoresSafeArea()
+            VStack(spacing: 14) {
+                EmptyStateCard(icon: .warning, title: "Telegram 页面空白",
+                               detail: "多半是代理没走通（Telegram 需走代理），或这一版网页在内嵌浏览器里加载失败。确认代理开着后刷新，或换 A 版试试。")
+                HStack(spacing: 12) {
+                    Button("刷新") { browser.retry() }
+                        .buttonStyle(PillButtonStyle(kind: .secondary, height: 42))
+                    Button(browser.telegramVersionA ? "换 K 版" : "换 A 版") { browser.switchTelegramVersion() }
+                        .buttonStyle(PillButtonStyle(kind: .primary, height: 42))
+                }
+            }
+            .padding(.horizontal, 24)
+        }
     }
 
     /// 网页没打开（断网、地址错误、证书问题）：说明原因并给重试，免得只看到一片空白
@@ -406,6 +468,41 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored private var isShutDown = false
     private static let maxProbes = 4
 
+    // MARK: Telegram 模式
+    /// 链接是 t.me / telegram.me / web.telegram.org 时进入：打开 Telegram 网页版并注入下载脚本，
+    /// 而不是打开抓不到大文件的 t.me 预览页
+    let telegramMode: Bool
+    /// 当前用的是 A 版（/a/）还是 K 版（/k/）
+    private(set) var telegramVersionA: Bool
+    /// 页面加载完仍空白（白屏检测命中）
+    private(set) var telegramBlank = false
+    /// 底部提示条的动态状态（保存进度 / 结果），为空时显示操作提示
+    private(set) var telegramStatus: String?
+    /// 原链接里的频道名（提示用户登录后自己进哪个频道；深链格式不确定，不编造）
+    @ObservationIgnored private let telegramChannel: String?
+    /// 脚本下载好的临时文件交给界面登记进下载列表；抛错视为保存失败
+    @ObservationIgnored var onTelegramFile: (@MainActor (URL, String) async throws -> Void)?
+    @ObservationIgnored var onTelegramEvent: (@MainActor (String, Bool) -> Void)?
+    @ObservationIgnored private var telegramBlankTask: Task<Void, Never>?
+    /// 正在经 JS bridge 回传的文件：编号 → 临时文件
+    @ObservationIgnored private var telegramTransfers: [String: TelegramTransfer] = [:]
+
+    var telegramHint: String {
+        if let channel = telegramChannel {
+            return "登录后进频道 @\(channel) 点开图片/视频，点页面里的下载按钮即可保存"
+        }
+        return "登录后进频道点开图片/视频，点页面里的下载按钮即可保存"
+    }
+
+    private struct TelegramTransfer {
+        let url: URL
+        let name: String
+        let expectedSize: Int64
+        var handle: FileHandle?
+        var received: Int64 = 0
+        var nextSeq = 0
+    }
+
     /// 页面里出现过的 MSE 轨道：SourceBuffer 编号 → MIME
     private(set) var mseTracks: [String: String] = [:]
     private(set) var recording = false
@@ -435,25 +532,80 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     }
 
     init(url: String) {
-        currentURL = url
+        let telegram = Self.telegramEntry(for: url)
+        telegramMode = telegram != nil
+        telegramVersionA = telegram?.versionA ?? false
+        telegramChannel = telegram?.channel
+        currentURL = telegram?.entry ?? url
         let config = WKWebViewConfiguration()
         // 用默认数据存储：在这里登录过的网站下次还在，下载时也能带上它的 Cookie
         config.websiteDataStore = .default()
         config.websiteDataStore.useAppProxy()
         config.allowsInlineMediaPlayback = true
+        // Telegram 网页版保持移动版 Safari UA：webk/webz 在 iPhone Safari 上本就是移动布局，
+        // 换桌面 UA 只会让登录二维码页变成桌面宽版、在手机上更难用；白屏更可能出在代理或页面脚本冲突
         config.applicationNameForUserAgent = "Version/\(LoginWebView.safariVersion) Mobile/15E148 Safari/604.1"
         let controller = WKUserContentController()
-        controller.addUserScript(WKUserScript(source: Self.sniffScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        controller.addUserScript(WKUserScript(source: Self.mseScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        if telegramMode {
+            // Telegram 模式不注入通用嗅探 / MSE 脚本：它们定时扫描整页 DOM、钩 fetch，
+            // 对 webk 这种大型单页应用是负担，也可能干扰它启动；媒体下载由专用脚本负责
+            if let script = Self.telegramScript {
+                controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+            }
+        } else {
+            controller.addUserScript(WKUserScript(source: Self.sniffScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            controller.addUserScript(WKUserScript(source: Self.mseScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         config.userContentController = controller
         webView = WKWebView(frame: .zero, configuration: config)
         webView.allowsBackForwardNavigationGestures = true
         super.init()
         controller.add(WeakMessageHandler(self), name: "cloudnSniff")
         controller.add(WeakMessageHandler(self), name: "cloudnMSE")
+        controller.add(WeakMessageHandler(self), name: "cloudnTGDownload")
         webView.navigationDelegate = self
-        if let target = URL(string: url) { webView.load(URLRequest(url: target)) }
-        sourceScanTask = Task { [weak self] in await self?.scanSource(url) }
+        if let target = URL(string: currentURL) { webView.load(URLRequest(url: target)) }
+        if !telegramMode {
+            sourceScanTask = Task { [weak self] in await self?.scanSource(url) }
+        }
+    }
+
+    /// Telegram 链接识别：t.me / telegram.me 的消息链接预览页对大文件只给封面，
+    /// 改开网页版（默认 K 版，用户粘的已是 /a/ 就保留 A 版）；频道名只作提示，不拼深链
+    private static func telegramEntry(for raw: String) -> (entry: String, versionA: Bool, channel: String?)? {
+        guard let url = URL(string: raw), let host = url.host?.lowercased() else { return nil }
+        switch host {
+        case "t.me", "telegram.me", "www.t.me":
+            let parts = url.pathComponents.filter { $0 != "/" }
+            // joinchat / +邀请码 / s 公开预览等不是频道名，不拿来提示
+            let channel = parts.first.flatMap { name -> String? in
+                ["joinchat", "s", "c", "addstickers", "proxy"].contains(name.lowercased()) || name.hasPrefix("+") ? nil : name
+            }
+            return ("https://web.telegram.org/k/", false, channel)
+        case "web.telegram.org", "webk.telegram.org", "webz.telegram.org":
+            let versionA = host == "webz.telegram.org" || url.path.hasPrefix("/a")
+            return (versionA ? "https://web.telegram.org/a/" : "https://web.telegram.org/k/", versionA, nil)
+        default:
+            return nil
+        }
+    }
+
+    /// 在 K / A 两版之间切换（某一版白屏或下载按钮不出现时换另一版）
+    func switchTelegramVersion() {
+        guard telegramMode else { return }
+        // 换版本等于换页面：未回传完的文件作废，白屏检测重新计时
+        telegramBlankTask?.cancel()
+        for transfer in telegramTransfers.values {
+            try? transfer.handle?.close()
+            try? FileManager.default.removeItem(at: transfer.url)
+        }
+        telegramTransfers = [:]
+        telegramVersionA.toggle()
+        telegramBlank = false
+        telegramStatus = nil
+        let target = telegramVersionA ? "https://web.telegram.org/a/" : "https://web.telegram.org/k/"
+        currentURL = target
+        if let url = URL(string: target) { webView.load(URLRequest(url: url)) }
     }
 
     /// 页面源码里直接写着的音视频地址（og:video、<video> 标签、脚本里的 .m3u8 / .mp4）：和页面加载同时进行，
@@ -483,6 +635,10 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "cloudnTGDownload" {
+            if let body = message.body as? [String: Any] { handleTelegramDownload(body) }
+            return
+        }
         if message.name == "cloudnMSE" {
             if let body = message.body as? [String: Any] { handleMSE(body, frame: message.frameInfo) }
             return
@@ -524,6 +680,121 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         guard let i = medias.firstIndex(where: { $0.id == media.id }) else { return }
         medias[i].info = info
         medias[i].probing = false
+    }
+
+    // MARK: Telegram 下载落盘
+
+    /// JS bridge 回传：start（文件名/大小）→ data（base64 分片，带序号）→ end / error。
+    /// 脚本在页面里把 blob 分片发回，这里顺序写临时文件，完整后登记进下载列表
+    private func handleTelegramDownload(_ body: [String: Any]) {
+        guard let type = body["type"] as? String, let id = body["id"] as? String else { return }
+        switch type {
+        case "start":
+            let name = Self.sanitizedFileName(body["name"] as? String ?? "")
+            let size = (body["size"] as? NSNumber)?.int64Value ?? 0
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudn-telegram", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = dir.appendingPathComponent(UUID().uuidString + "-" + name)
+            guard FileManager.default.createFile(atPath: file.path, contents: nil),
+                  let handle = try? FileHandle(forWritingTo: file) else {
+                telegramEvent("保存失败：无法创建临时文件", error: true)
+                return
+            }
+            telegramTransfers[id] = TelegramTransfer(url: file, name: name, expectedSize: size, handle: handle)
+            telegramStatus = "正在保存 \(name)…"
+        case "data":
+            guard var transfer = telegramTransfers[id],
+                  let seq = (body["seq"] as? NSNumber)?.intValue,
+                  let encoded = body["data"] as? String,
+                  let data = Data(base64Encoded: encoded) else {
+                failTelegramTransfer(id, message: "保存失败：数据分片损坏，请重试")
+                return
+            }
+            guard seq == transfer.nextSeq else {
+                failTelegramTransfer(id, message: "保存失败：数据分片丢失，请重试")
+                return
+            }
+            do {
+                try transfer.handle?.write(contentsOf: data)
+            } catch {
+                failTelegramTransfer(id, message: "保存失败：\(error.localizedDescription)")
+                return
+            }
+            transfer.received += Int64(data.count)
+            transfer.nextSeq += 1
+            telegramTransfers[id] = transfer
+            if transfer.expectedSize > 0 {
+                telegramStatus = "正在保存 \(transfer.name) · \(ByteFormat.string(transfer.received)) / \(ByteFormat.string(transfer.expectedSize))"
+            }
+        case "end":
+            guard var transfer = telegramTransfers.removeValue(forKey: id) else { return }
+            try? transfer.handle?.close()
+            transfer.handle = nil
+            guard transfer.received > 0,
+                  transfer.expectedSize <= 0 || transfer.received == transfer.expectedSize else {
+                try? FileManager.default.removeItem(at: transfer.url)
+                telegramEvent("保存失败：文件不完整，请重试", error: true)
+                return
+            }
+            guard let onTelegramFile else {
+                try? FileManager.default.removeItem(at: transfer.url)
+                telegramEvent("保存失败：下载列表未就绪，请重试", error: true)
+                return
+            }
+            let file = transfer.url
+            let name = transfer.name
+            Task { [weak self] in
+                do {
+                    try await onTelegramFile(file, name)
+                    self?.telegramEvent("\(name) 已存到下载", error: false)
+                } catch {
+                    try? FileManager.default.removeItem(at: file)
+                    self?.telegramEvent("保存失败：\(error.localizedDescription)", error: true)
+                }
+            }
+        case "error":
+            failTelegramTransfer(id, message: "保存失败：\(body["message"] as? String ?? "页面读取文件出错")")
+        default:
+            break
+        }
+    }
+
+    private func failTelegramTransfer(_ id: String, message: String) {
+        if let transfer = telegramTransfers.removeValue(forKey: id) {
+            try? transfer.handle?.close()
+            try? FileManager.default.removeItem(at: transfer.url)
+        }
+        telegramEvent(message, error: true)
+    }
+
+    private func telegramEvent(_ message: String, error: Bool) {
+        telegramStatus = message
+        onTelegramEvent?(message, error)
+    }
+
+    /// 脚本给的文件名不可信：去掉路径分隔与控制字符，空名给兜底
+    private static func sanitizedFileName(_ raw: String) -> String {
+        let cleaned = raw.unicodeScalars
+            .map { CharacterSet(charactersIn: "/\\:\u{0}").contains($0) || $0.value < 0x20 ? "_" : Character($0) }
+        let name = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty || name == "." || name == ".." ? "telegram-file" : name
+    }
+
+    /// 加载完成后过几秒看页面有没有真正渲染出内容；还是空白就亮出白屏卡片（代理 / 版本问题）
+    private func scheduleTelegramBlankCheck() {
+        guard telegramMode else { return }
+        telegramBlankTask?.cancel()
+        telegramBlankTask = Task { [weak self] in
+            // 弱网/代理慢时 webk 首屏可能十几秒才渲染：等 10 秒，空白再等 5 秒复查，避免误判
+            for delay in [10, 5] {
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self, !Task.isCancelled, !self.isShutDown, !self.loading else { return }
+                let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').trim().length;var els=b.querySelectorAll('button,input,canvas,img,a').length;return t+els*10;})()"
+                let score = (try? await self.webView.evaluateJavaScript(probe) as? NSNumber)?.intValue ?? -1
+                if score > 0 { return }
+                if delay == 5 { self.telegramBlank = true }
+            }
+        }
     }
 
     // MARK: MSE 录制
@@ -617,9 +888,17 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         activeProbes = 0
         webView.stopLoading()
         webView.navigationDelegate = nil
+        telegramBlankTask?.cancel()
+        telegramBlankTask = nil
+        for transfer in telegramTransfers.values {
+            try? transfer.handle?.close()
+            try? FileManager.default.removeItem(at: transfer.url)
+        }
+        telegramTransfers = [:]
         let ucc = webView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: "cloudnSniff")
         ucc.removeScriptMessageHandler(forName: "cloudnMSE")
+        ucc.removeScriptMessageHandler(forName: "cloudnTGDownload")
         ucc.removeAllUserScripts()
         webView.loadHTMLString("", baseURL: nil)
     }
@@ -649,6 +928,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// 刷新；页面一次都没打开成功时 webView 没有地址，reload 什么也不做，改为重新载入原地址
     func retry() {
         loadError = nil
+        telegramBlank = false
         if committed {
             webView.reload()
         } else if let target = URL(string: currentURL) {
@@ -666,6 +946,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         loading = true
         loadError = nil
+        telegramBlank = false
+        telegramBlankTask?.cancel()
         // 换页面了：旧页面的 MSE 轨道作废（录制中保留，结束后再清）
         if !recording && !mseTracks.isEmpty {
             mseTracks = [:]
@@ -682,6 +964,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loading = false
         refreshState()
+        scheduleTelegramBlankCheck()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -697,6 +980,88 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         let ignored = (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled) || (ns.domain == "WebKitErrorDomain" && ns.code == 102)
         if !ignored && !committed { loadError = ns.localizedDescription }
     }
+
+    /// Telegram 模式注入脚本：先装落盘 bridge，再运行打包的 Telegram-Media-Downloader
+    /// （Resources/tel_download.js，GPL-3.0，出处见文件头）。只在 telegram.org 域名生效。
+    /// 脚本下载靠 blob 地址 + a[download] 点击，WKWebView 里不会自己存文件：
+    /// bridge 钩住 createObjectURL 记住 blob，拦截下载点击后把文件分片 base64 发回应用落盘。
+    /// 官方下载按钮（未限制保存的内容）同样走 blob，一并被接住。
+    static var telegramScript: String? {
+        let url = Bundle.main.url(forResource: "tel_download", withExtension: "js")
+            ?? Bundle.main.url(forResource: "tel_download", withExtension: "js", subdirectory: "Resources")
+        guard let url, let source = try? String(contentsOf: url, encoding: .utf8) else {
+            Log.error("Telegram 下载脚本资源缺失")
+            return nil
+        }
+        return telegramBridgeScript
+            + "\nif (/(^|\\.)telegram\\.org$/.test(location.hostname)) {\n"
+            + source
+            + "\n}\n"
+    }
+
+    private static let telegramBridgeScript = #"""
+    (function(){
+      if (window.__cloudnTG) return;
+      if (!/(^|\.)telegram\.org$/.test(location.hostname)) return;
+      window.__cloudnTG = true;
+      var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cloudnTGDownload;
+      if (!handler) return;
+      var blobs = new Map();
+      var origCreate = URL.createObjectURL.bind(URL);
+      var origRevoke = URL.revokeObjectURL.bind(URL);
+      URL.createObjectURL = function(obj){
+        var u = origCreate(obj);
+        try {
+          if (obj instanceof Blob) {
+            blobs.set(u, obj);
+            // 只留最近的：下载的 blob 是点击前刚建的，旧的预览图 blob 不必一直占内存
+            while (blobs.size > 32) blobs.delete(blobs.keys().next().value);
+          }
+        } catch (e) {}
+        return u;
+      };
+      URL.revokeObjectURL = function(u){
+        // 下载脚本点完就 revoke：先留住 blob，等 bridge 读完再真正释放
+        if (blobs.has(u)) { setTimeout(function(){ blobs.delete(u); origRevoke(u); }, 30000); return; }
+        origRevoke(u);
+      };
+      function b64(u8){
+        var s = '', step = 0x8000;
+        for (var i = 0; i < u8.length; i += step) s += String.fromCharCode.apply(null, u8.subarray(i, Math.min(u8.length, i + step)));
+        return btoa(s);
+      }
+      async function send(blob, name){
+        var id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+        var PIECE = 512 * 1024;
+        try {
+          handler.postMessage({type: 'start', id: id, name: name || 'telegram-file', size: blob.size});
+          var seq = 0;
+          for (var off = 0; off < blob.size; off += PIECE) {
+            var buf = await blob.slice(off, Math.min(blob.size, off + PIECE)).arrayBuffer();
+            handler.postMessage({type: 'data', id: id, seq: seq++, data: b64(new Uint8Array(buf))});
+            // 让出主线程，避免大文件上千分片瞬间压满 IPC 队列
+            await new Promise(function(r){ setTimeout(r, 2); });
+          }
+          handler.postMessage({type: 'end', id: id});
+        } catch (e) {
+          try { handler.postMessage({type: 'error', id: id, message: String(e && e.message || e)}); } catch (e2) {}
+        }
+      }
+      var origClick = HTMLAnchorElement.prototype.click;
+      HTMLAnchorElement.prototype.click = function(){
+        try {
+          var href = this.href || '';
+          if (this.hasAttribute('download') && blobs.has(href)) {
+            var blob = blobs.get(href);
+            blobs.delete(href);
+            send(blob, this.getAttribute('download') || '');
+            return;
+          }
+        } catch (e) {}
+        return origClick.apply(this, arguments);
+      };
+    })();
+    """#
 
     /// 在每个页面（含 iframe）里：监听资源加载、fetch / XHR 请求和 video / audio 元素，
     /// 地址像音视频（扩展名或 m3u8）就发回来；blob: / data: 地址无法下载，跳过
