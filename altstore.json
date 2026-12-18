@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.5",
+          "buildVersion": "18",
+          "date": "2026-12-18T09:54:19Z",
+          "localizedDescription": "融合版更新：粘贴带消息编号的 t.me 链接，登录后自动定位到那条消息（公开与私密频道均可），不用在频道里自己翻；打开频道时不再自动下载/自动播放里面的视频和文件，点开才加载，省流量也不转圈。图片仍正常显示，下载按钮用法不变。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.5/Cloudn-v1.4.5.ipa",
+          "size": 9096750,
+          "sha256": "e2b6a8bddb1ae3f345cd8cad85d0411c2e62662ea8b75e9d469815a1938cd794",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.4",
           "buildVersion": "17",
           "date": "2026-12-18T09:14:24Z",
