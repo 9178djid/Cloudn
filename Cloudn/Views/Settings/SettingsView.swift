@@ -205,7 +205,8 @@ struct SettingsView: View {
         }
         .task {
             if let log = Log.fileURL, FileManager.default.fileExists(atPath: log.path) { logFile = log }
-            webCacheSize = await WebCache.estimatedSize()
+            let size = await WebCache.estimatedSize()
+            await MainActor.run { webCacheSize = size }
         }
     }
 }
@@ -225,19 +226,29 @@ extension SettingsView {
         }
     }
 
+    /// 必须在主线程：WKWebsiteDataStore 是 @MainActor 类，@State 与 toast 也只能在
+    /// 主线程改。v1.4.7 在非隔离 Task 里调 removeData，等于后台线程调 WebKit，
+    /// 点「清理网页缓存」直接闪退（Swift 5 模式只警告不报错，编译能过）。
+    @MainActor
     private func clearWebCache() {
+        guard !clearingWebCache else { return }
         clearingWebCache = true
-        Task {
-            await WebCache.clear()
+        Task { @MainActor in
+            defer { clearingWebCache = false }
+            let cleared = await WebCache.clear()
             webCacheSize = await WebCache.estimatedSize()
-            clearingWebCache = false
-            app.show("网页缓存已清理，登录状态保留")
+            if cleared {
+                app.show("网页缓存已清理，登录状态保留")
+            } else {
+                app.show("网页缓存清理超时，未能确认清完，可稍后再试", error: true)
+            }
         }
     }
 
+    @MainActor
     private func checkUpdate() {
         checking = true
-        Task {
+        Task { @MainActor in
             defer { checking = false }
             do {
                 app.settings.lastUpdateCheck = Date()
@@ -563,9 +574,39 @@ enum WebCache {
         WKWebsiteDataTypeFetchCache,
     ]
 
-    static func clear() async {
-        await WKWebsiteDataStore.default().removeData(
-            ofTypes: cacheTypes, modifiedSince: .distantPast)
+    /// 返回是否确认清完。WKWebsiteDataStore 是 @MainActor 类，必须在主线程调，
+    /// 后台线程调用会让 WebKit 崩溃带走整个 App（v1.4.7 闪退根因）。
+    /// 带超时兜底：WebKit 若迟迟不回调，不让界面一直转圈，报失败让用户重试。
+    @MainActor
+    static func clear() async -> Bool {
+        // 不用 withTaskGroup 做超时：它会等所有子任务结束才返回，而 removeData
+        // 不响应取消，超时就形同虚设。用一次性 continuation 竞速，先到者胜，
+        // 迟到的回调直接忽略（WebKit 那边照常清完，不受影响）。
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let gate = ResumeOnce(continuation)
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: cacheTypes, modifiedSince: .distantPast) {
+                gate.resume(true)
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(30))
+                gate.resume(false)
+            }
+        }
+    }
+
+    /// continuation 只能 resume 一次，超时与完成回调竞速时靠它防重复 resume 崩溃
+    private final class ResumeOnce: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
+        func resume(_ value: Bool) {
+            lock.lock()
+            let pending = continuation
+            continuation = nil
+            lock.unlock()
+            pending?.resume(returning: value)
+        }
     }
 
     /// WKWebsiteDataStore 不提供缓存大小的公开 API，只能估算沙盒里网页缓存目录的
@@ -599,12 +640,25 @@ enum WebCache {
 
     private static func directorySize(_ url: URL, fm: FileManager) -> Int64 {
         guard let enumerator = fm.enumerator(
-            at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]) else { return 0 }
         var total: Int64 = 0
+        var seen = 0
         for case let file as URL in enumerator {
-            let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-            if values?.isRegularFile == true { total += Int64(values?.fileSize ?? 0) }
+            // 防御：缓存目录异常膨胀/符号链接成环时不无限枚举，避免卡死或内存爆掉；
+            // 估算值本来就是约数，封顶后仍可显示。
+            seen += 1
+            if seen > 200_000 || Task.isCancelled { break }
+            let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+            if values?.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            if values?.isRegularFile == true {
+                let size = Int64(values?.fileSize ?? 0)
+                let (sum, overflow) = total.addingReportingOverflow(size)
+                total = overflow ? Int64.max : sum
+            }
         }
         return total
     }
