@@ -879,7 +879,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 guard let self, !Task.isCancelled, !self.isShutDown, !self.loading else { return }
                 // -2 坏页；2 健康（聊天列表或登录表单）；1 有内容但未确认；0 空白
                 // 文案先归一化弯引号再匹配，免得 didn't 的 ’ 让正则落空
-                let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').replace(/[\u2018\u2019]/g,\"'\").toLowerCase();if(t.indexOf(\"telegram didn't load\")>=0&&t.indexOf('could not be downloaded')>=0)return -2;if(document.querySelector('#chatlist-container,.chatlist,#MiddleColumn,.ChatList,input[type=password]'))return 2;if(/sign in to telegram|log in by qr/.test(t))return 2;var els=b.querySelectorAll('button,input,canvas,img,a').length;return (t.trim().length+els*10)>0?1:0;})()"
+                let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').replace(/[\\u2018\\u2019]/g,\"'\").toLowerCase();if(t.indexOf(\"telegram didn't load\")>=0&&t.indexOf('could not be downloaded')>=0)return -2;if(document.querySelector('#chatlist-container,.chatlist,#MiddleColumn,.ChatList,input[type=password]'))return 2;if(/sign in to telegram|log in by qr/.test(t))return 2;var els=b.querySelectorAll('button,input,canvas,img,a').length;return (t.trim().length+els*10)>0?1:0;})()"
                 let score = (try? await self.webView.evaluateJavaScript(probe) as? NSNumber)?.intValue ?? -1
                 if score == -2 {
                     await self.healTelegramCache()
