@@ -28,6 +28,9 @@ struct AccountsView: View {
     @AppStorage("accounts.drivePinnedSet") private var drivePinnedSet = false
     @AppStorage("accounts.videoPinnedSet") private var videoPinnedSet = false
     @State private var layoutGroup: PlatformLayout.Group?
+    /// Telegram 不走账号体系（网页版登录态在 WKWebView 数据存储里），独立入口 + 登录标记
+    @State private var showingTelegram = false
+    @AppStorage(SnifferBrowser.telegramLoggedInKey) private var telegramLoggedIn = false
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private func hasAccount(_ kind: AccountKind) -> Bool { app.accounts.accounts[kind] != nil }
@@ -79,6 +82,8 @@ struct AccountsView: View {
                                 videoRow(kind)
                                 RowDivider(leading: 60)
                             }
+                            telegramRow
+                            RowDivider(leading: 60)
                             moreVideosRow(hidden: videoKinds.count - shownVideos.count)
                         }
                         .card()
@@ -125,6 +130,7 @@ struct AccountsView: View {
                 }
             }
             .sheet(item: $layoutGroup) { PlatformLayoutView(group: $0) }
+            .fullScreenCover(isPresented: $showingTelegram) { SnifferView(url: "https://web.telegram.org/k/") }
             .sheet(isPresented: $exporting) { AuthExportView() }
             .sheet(item: $importData) { AuthImportView(data: $0.data) }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .json]) { result in
@@ -260,6 +266,42 @@ struct AccountsView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .modifier(LogoutDialog(kind: kind, logoutKind: $logoutKind))
+    }
+
+    /// Telegram 行：不在 AccountKind 枚举里（没有可保存的凭据，登录态是网页版会话），
+    /// 不参与排序/显示自定义，固定在视频平台卡片内。点按打开 Telegram 下载页，
+    /// 在那里扫码登录、进频道下限制保存的媒体；登录标记由下载页检测到已登录时写入
+    private var telegramRow: some View {
+        Button { showingTelegram = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "paperplane.fill")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(telegramLoggedIn ? Color.clayInk : Color.ink3)
+                    .frame(width: 32, height: 32)
+                    .background(Color.claySoft, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Telegram").font(.subheadline.weight(.medium)).foregroundStyle(Color.ink)
+                    Text(telegramLoggedIn ? "已登录网页版 · 点按打开下载" : "点按打开 / 登录，下载限制保存的媒体")
+                        .font(.caption)
+                        .foregroundStyle(telegramLoggedIn ? Color.success : Color.ink3)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if !telegramLoggedIn {
+                    Text("登录")
+                        .font(.footnote)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(Color.fillMuted, in: Capsule())
+                        .foregroundStyle(Color.ink)
+                }
+                IconView(.chevronRight, size: 12).foregroundStyle(Color.ink3)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var loggedKinds: Set<AccountKind> { Set(app.accounts.accounts.keys) }

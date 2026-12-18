@@ -478,8 +478,10 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     private(set) var telegramBlank = false
     /// 底部提示条的动态状态（保存进度 / 结果），为空时显示操作提示
     private(set) var telegramStatus: String?
-    /// 原链接里的频道名（提示用户登录后自己进哪个频道；深链格式不确定，不编造）
-    @ObservationIgnored private let telegramChannel: String?
+    /// 原链接指向的会话（公开频道名 / 私密频道数字 ID），直达网页版对应会话
+    @ObservationIgnored private let telegramPeer: TelegramPeer?
+    /// 原链接里的消息编号：消息级直达格式未核实，只在提示里告诉用户定位哪条
+    @ObservationIgnored private let telegramMessageID: String?
     /// 脚本下载好的临时文件交给界面登记进下载列表；抛错视为保存失败
     @ObservationIgnored var onTelegramFile: (@MainActor (URL, String) async throws -> Void)?
     @ObservationIgnored var onTelegramEvent: (@MainActor (String, Bool) -> Void)?
@@ -488,11 +490,32 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored private var telegramTransfers: [String: TelegramTransfer] = [:]
 
     var telegramHint: String {
-        if let channel = telegramChannel {
-            return "登录后进频道 @\(channel) 点开图片/视频，点页面里的下载按钮即可保存"
+        let message = telegramMessageID.map { "（消息 #\($0)，在频道里定位到这条）" } ?? ""
+        if case .username(let name) = telegramPeer {
+            return "已直达频道 @\(name)\(message)，点开图片/视频，点页面里的下载按钮即可保存；未登录请先登录"
+        }
+        if telegramPeer != nil {
+            return "已直达该频道\(message)，点开图片/视频，点页面里的下载按钮即可保存；未登录请先登录"
         }
         return "登录后进频道点开图片/视频，点页面里的下载按钮即可保存"
     }
+
+    /// 链接指向的会话。网页版 hash 格式：公开频道 K/A 版都是 #@username；
+    /// 私密频道 K 版 #-<id>（不带 100 前缀），A 版 #-100<id>
+    enum TelegramPeer {
+        case username(String)
+        case privateID(String)
+
+        func hash(versionA: Bool) -> String {
+            switch self {
+            case .username(let name): return "#@\(name)"
+            case .privateID(let id): return versionA ? "#-100\(id)" : "#-\(id)"
+            }
+        }
+    }
+
+    /// 「我的」页 Telegram 行的登录标记：网页版页面确认已登录时写入，只存布尔、不读凭据
+    static let telegramLoggedInKey = "cloudn.telegramLoggedIn"
 
     private struct TelegramTransfer {
         let url: URL
@@ -535,7 +558,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         let telegram = Self.telegramEntry(for: url)
         telegramMode = telegram != nil
         telegramVersionA = telegram?.versionA ?? false
-        telegramChannel = telegram?.channel
+        telegramPeer = telegram?.peer
+        telegramMessageID = telegram?.messageID
         currentURL = telegram?.entry ?? url
         let config = WKWebViewConfiguration()
         // 用默认数据存储：在这里登录过的网站下次还在，下载时也能带上它的 Cookie
@@ -571,20 +595,54 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     }
 
     /// Telegram 链接识别：t.me / telegram.me 的消息链接预览页对大文件只给封面，
-    /// 改开网页版（默认 K 版，用户粘的已是 /a/ 就保留 A 版）；频道名只作提示，不拼深链
-    private static func telegramEntry(for raw: String) -> (entry: String, versionA: Bool, channel: String?)? {
+    /// 改开网页版并直达对应会话（公开 #@username、私密 #-id / #-100id）；默认 K 版，
+    /// 用户粘的已是 /a/ 就保留 A 版。邀请链接无法直达，只开网页版首页。
+    /// 消息级直达格式未核实：只直达频道，消息编号留给底部提示
+    private static func telegramEntry(for raw: String)
+        -> (entry: String, versionA: Bool, peer: TelegramPeer?, messageID: String?)? {
         guard let url = URL(string: raw), let host = url.host?.lowercased() else { return nil }
+        func entry(versionA: Bool, peer: TelegramPeer?) -> String {
+            "https://web.telegram.org/\(versionA ? "a" : "k")/" + (peer?.hash(versionA: versionA) ?? "")
+        }
         switch host {
         case "t.me", "telegram.me", "www.t.me":
             let parts = url.pathComponents.filter { $0 != "/" }
-            // joinchat / +邀请码 / s 公开预览等不是频道名，不拿来提示
-            let channel = parts.first.flatMap { name -> String? in
-                ["joinchat", "s", "c", "addstickers", "proxy"].contains(name.lowercased()) || name.hasPrefix("+") ? nil : name
+            guard let first = parts.first else { return (entry(versionA: false, peer: nil), false, nil, nil) }
+            let lower = first.lowercased()
+            if lower == "c", parts.count >= 2, parts[1].allSatisfy(\.isNumber) {
+                // 私密频道/群组 t.me/c/<id>[/<msgId>]
+                let peer = TelegramPeer.privateID(parts[1])
+                let messageID = parts.count >= 3 && parts[2].allSatisfy(\.isNumber) ? parts[2] : nil
+                return (entry(versionA: false, peer: peer), false, peer, messageID)
             }
-            return ("https://web.telegram.org/k/", false, channel)
+            if lower == "s", parts.count >= 2 {
+                // 公开预览 t.me/s/<username>[/<msgId>]
+                let peer = TelegramPeer.username(parts[1])
+                let messageID = parts.count >= 3 && parts[2].allSatisfy(\.isNumber) ? parts[2] : nil
+                return (entry(versionA: false, peer: peer), false, peer, messageID)
+            }
+            // joinchat / +邀请码 / 贴纸包等不是会话名，只开首页
+            let reserved = ["joinchat", "addstickers", "addemoji", "addtheme", "proxy", "share", "iv", "auth"]
+            if reserved.contains(lower) || first.hasPrefix("+") {
+                return (entry(versionA: false, peer: nil), false, nil, nil)
+            }
+            let peer = TelegramPeer.username(first)
+            let messageID = parts.count >= 2 && parts[1].allSatisfy(\.isNumber) ? parts[1] : nil
+            return (entry(versionA: false, peer: peer), false, peer, messageID)
         case "web.telegram.org", "webk.telegram.org", "webz.telegram.org":
             let versionA = host == "webz.telegram.org" || url.path.hasPrefix("/a")
-            return (versionA ? "https://web.telegram.org/a/" : "https://web.telegram.org/k/", versionA, nil)
+            // 已是网页版链接：保留其 hash 指向的会话（#@username / #-id），切换版本时按格式转换
+            var peer: TelegramPeer?
+            if let fragment = url.fragment, !fragment.isEmpty {
+                if fragment.hasPrefix("@") {
+                    peer = .username(String(fragment.dropFirst()))
+                } else if fragment.hasPrefix("-") {
+                    var id = String(fragment.dropFirst())
+                    if versionA, id.hasPrefix("100") { id = String(id.dropFirst(3)) }
+                    if !id.isEmpty, id.allSatisfy(\.isNumber) { peer = .privateID(id) }
+                }
+            }
+            return (entry(versionA: versionA, peer: peer), versionA, peer, nil)
         default:
             return nil
         }
@@ -603,7 +661,9 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         telegramVersionA.toggle()
         telegramBlank = false
         telegramStatus = nil
-        let target = telegramVersionA ? "https://web.telegram.org/a/" : "https://web.telegram.org/k/"
+        // 切换版本保留直达的会话（私密频道 hash 格式两版不同，peer.hash 已按版本生成）
+        let target = "https://web.telegram.org/\(telegramVersionA ? "a" : "k")/"
+            + (telegramPeer?.hash(versionA: telegramVersionA) ?? "")
         currentURL = target
         if let url = URL(string: target) { webView.load(URLRequest(url: url)) }
     }
@@ -636,7 +696,13 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "cloudnTGDownload" {
-            if let body = message.body as? [String: Any] { handleTelegramDownload(body) }
+            if let body = message.body as? [String: Any] {
+                if body["type"] as? String == "login" {
+                    UserDefaults.standard.set(true, forKey: Self.telegramLoggedInKey)
+                } else {
+                    handleTelegramDownload(body)
+                }
+            }
             return
         }
         if message.name == "cloudnMSE" {
@@ -791,9 +857,34 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 guard let self, !Task.isCancelled, !self.isShutDown, !self.loading else { return }
                 let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').trim().length;var els=b.querySelectorAll('button,input,canvas,img,a').length;return t+els*10;})()"
                 let score = (try? await self.webView.evaluateJavaScript(probe) as? NSNumber)?.intValue ?? -1
-                if score > 0 { return }
+                if score > 0 {
+                    await self.detectTelegramLogin()
+                    return
+                }
                 if delay == 5 { self.telegramBlank = true }
             }
+        }
+    }
+
+    /// 检测网页版是否已登录，供「我的」页 Telegram 行显示状态。
+    /// 只判存在性、不读取任何凭据值：K 版登录后 localStorage 有 user_auth（含 dcID/id）；
+    /// A 版会话结构不同，改看页面是否已进入聊天界面（出现聊天列表且无登录表单）。
+    /// 检测不到就不写标记，「我的」页只显示「点按打开 / 登录」，不假装已登录
+    private func detectTelegramLogin() async {
+        let js = """
+        (function(){
+          try {
+            var raw = localStorage.getItem('user_auth');
+            if (raw) { var a = JSON.parse(raw); if (a && a.dcID && a.id) return true; }
+          } catch (e) {}
+          var text = (document.body && document.body.innerText) || '';
+          var loginForm = /Sign in to Telegram|登录 Telegram|Log in by QR|扫描二维码登录/.test(text);
+          return !loginForm && !!document.querySelector('#chatlist-container, .chatlist, #MiddleColumn, .ChatList');
+        })()
+        """
+        let loggedIn = (try? await webView.evaluateJavaScript(js) as? NSNumber)?.boolValue ?? false
+        if loggedIn {
+            UserDefaults.standard.set(true, forKey: Self.telegramLoggedInKey)
         }
     }
 
@@ -1006,6 +1097,21 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       window.__cloudnTG = true;
       var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cloudnTGDownload;
       if (!handler) return;
+      // 登录状态上报（供「我的」页显示）：只判存在性、不读凭据值，确认已登录后停表。
+      // 网页版是单页应用，扫码登录后不刷新页面，所以要轮询而不是只查一次
+      var loginTimer = setInterval(function(){
+        try {
+          var raw = localStorage.getItem('user_auth');
+          var ok = false;
+          if (raw) { var a = JSON.parse(raw); ok = !!(a && a.dcID && a.id); }
+          if (!ok) {
+            var text = (document.body && document.body.innerText) || '';
+            ok = !/Sign in to Telegram|登录 Telegram|Log in by QR|扫描二维码登录/.test(text)
+              && !!document.querySelector('#chatlist-container, .chatlist, #MiddleColumn, .ChatList');
+          }
+          if (ok) { clearInterval(loginTimer); handler.postMessage({type: 'login'}); }
+        } catch (e) {}
+      }, 3000);
       var blobs = new Map();
       var origCreate = URL.createObjectURL.bind(URL);
       var origRevoke = URL.revokeObjectURL.bind(URL);
