@@ -18,6 +18,8 @@ final class DownloadActivity {
     /// 这一轮的实时活动被用户划掉（或被系统结束）：不再重建，等任务全部结束后的下一轮再显示
     private var suppressed = false
     /// 缓存主题色（避免每次刷新活动都做两次 trait color 解析）
+    /// Telegram 后台直下状态（与普通下载并入同一活动显示）
+    private var telegram: (note: String, fraction: Double)?
     private var cachedAccentHex: String?
     private var cachedAccentPair: String?
 
@@ -44,16 +46,17 @@ final class DownloadActivity {
         if let current = activity, current.activityState == .dismissed || current.activityState == .ended {
             activity = nil
             lastState = nil
-            suppressed = !active.isEmpty
+            suppressed = !active.isEmpty || telegram != nil
         }
         if activity == nil {
-            if active.isEmpty { suppressed = false }
-            guard !active.isEmpty, !suppressed, Date().timeIntervalSince(lastStartFailure) > 30 else { return }
+            if active.isEmpty && telegram == nil { suppressed = false }
+            guard !active.isEmpty || telegram != nil, !suppressed,
+                  Date().timeIntervalSince(lastStartFailure) > 30 else { return }
             baselineCompleted = Set(items.filter { $0.status == .completed }.map(\.id))
-            start(state(items, active: active))
+            start(merged(state(items, active: active)))
             return
         }
-        if active.isEmpty {
+        if active.isEmpty && telegram == nil {
             end(final: state(items, active: active))
             return
         }
@@ -61,12 +64,51 @@ final class DownloadActivity {
         // 实时活动更新有频率预算：先做廉价的节流判断，跳过多余的汇总和颜色解析
         let countsChanged = active.count != lastState?.active || finished != lastState?.finished
         guard countsChanged || Date().timeIntervalSince(lastUpdate) >= 5 else { return }
-        let next = state(items, active: active, finished: finished)
+        let next = merged(state(items, active: active, finished: finished))
         guard next != lastState else { return }
         lastUpdate = Date()
         lastState = next
         let content = ActivityContent(state: next, staleDate: Date().addingTimeInterval(120))
         Task { await activity?.update(content) }
+    }
+
+    /// Telegram 后台直下：定位/等待选择/逐条下载状态同步到灵动岛。
+    /// 与普通下载同时进行时计数合并，标题/说明优先显示 Telegram 状态
+    /// （它没有普通下载那样的文件行，用户更需要知道它卡在哪一步）。
+    func updateTelegram(note: String, fraction: Double, items: [DownloadItem]) {
+        if telegram == nil { suppressed = false }
+        telegram = (note, fraction)
+        update(with: items)
+    }
+
+    func endTelegram(finalNote: String?, failed: Bool, items: [DownloadItem]) {
+        telegram = nil
+        let active = items.filter { $0.status.isActive }
+        if active.isEmpty, let finalNote {
+            // 没有普通下载在跑：以 Telegram 的结果收尾活动（完成/失败文案），
+            // 取消时 finalNote 为 nil 直接结束不留尾巴
+            guard enabled, ActivityAuthorizationInfo().areActivitiesEnabled else { end(final: nil); return }
+            var final = state(items, active: active)
+            final.active = 0
+            final.title = "Telegram 下载"
+            final.note = finalNote
+            final.fraction = failed ? -1 : 1
+            final.failed = failed ? 1 : nil
+            if activity != nil { end(final: final) }
+        } else {
+            update(with: items)
+        }
+    }
+
+    private func merged(_ base: DownloadActivityAttributes.ContentState)
+        -> DownloadActivityAttributes.ContentState {
+        guard let telegram else { return base }
+        var next = base
+        next.active = base.active + 1
+        next.title = "Telegram 下载"
+        next.note = telegram.note
+        if base.active == 0 { next.fraction = telegram.fraction }
+        return next
     }
 
     private func finishedCount(_ items: [DownloadItem]) -> Int {
@@ -133,10 +175,12 @@ final class DownloadActivity {
     func enterBackground(_ items: [DownloadItem]) {
         guard let activity else { return }
         let active = items.filter { $0.status.isActive }
-        guard !active.isEmpty else { return }
-        var next = state(items, active: active)
+        guard !active.isEmpty || telegram != nil else { return }
+        var next = merged(state(items, active: active))
         let foregroundOnly = active.contains { !$0.backgrounded && !($0.request.kind == .file) }
-        next.note = foregroundOnly ? "部分任务回到应用后继续" : "后台下载中，打开应用查看进度"
+        if telegram == nil {
+            next.note = foregroundOnly ? "部分任务回到应用后继续" : "后台下载中，打开应用查看进度"
+        }
         next.speed = 0
         lastState = next
         lastUpdate = Date()

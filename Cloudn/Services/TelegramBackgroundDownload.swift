@@ -26,7 +26,7 @@ final class TelegramBackgroundDownloader {
         /// image / video / file / audio
         let kind: String
         /// 气泡缩略图（页面内转的小尺寸 JPEG）；拿不到时为 nil，界面用类型占位
-        let thumbnail: Data?
+        var thumbnail: Data?
         /// 文件消息的文件名（有则显示）
         let name: String
         var id: String { mid }
@@ -41,7 +41,9 @@ final class TelegramBackgroundDownloader {
     }
 
     private(set) var running = false
-    private(set) var status: String?
+    private(set) var status: String? {
+        didSet { syncActivity() }
+    }
     private(set) var failure: Failure?
     /// 非空表示已枚举到多个媒体、正等用户勾选（下载列表据此弹选择界面）
     private(set) var pendingChoices: [MediaChoice]?
@@ -78,6 +80,10 @@ final class TelegramBackgroundDownloader {
     @ObservationIgnored private var kindByMid: [String: String] = [:]
     /// 下到封面图已重试过的条目：只重试一次，第二次仍错就明确失败
     @ObservationIgnored private var coverRetried: Set<String> = []
+    /// 等待勾选期间补抓缩略图的轮次（有界，抓满或超轮次即停）
+    @ObservationIgnored private var thumbPolls = 0
+    /// 灵动岛同步用（DownloadStore 持有实时活动）；结束即清
+    @ObservationIgnored private weak var downloads: DownloadStore?
 
     // 每条媒体单独计的阶段计时，换条目时重置
     @ObservationIgnored private var chatReadyAt: Date?
@@ -107,6 +113,7 @@ final class TelegramBackgroundDownloader {
             show("已有 Telegram 下载进行中，等它完成或先取消", true)
             return
         }
+        self.downloads = downloads
         failure = nil
         pendingChoices = nil
         choicesTruncated = false
@@ -126,6 +133,7 @@ final class TelegramBackgroundDownloader {
         awaitingFile = false
         kindByMid = [:]
         coverRetried = []
+        thumbPolls = 0
         lastName = ""
         lastFailureReason = ""
         currentURL = url
@@ -197,6 +205,18 @@ final class TelegramBackgroundDownloader {
             }
         }
         pollTask = Task { [weak self] in await self?.poll(url: url) }
+    }
+
+    /// 状态文案同步灵动岛/锁屏（尊重设置「锁屏与灵动岛显示进度」开关，
+    /// 关了 DownloadActivity 内部直接不显示）。相册按已完成条数算进度，
+    /// 单条未知大小用不确定进度；等待选择时提示回应用勾选。
+    private func syncActivity() {
+        guard running, let status, let downloads else { return }
+        var note = status
+        if pendingChoices != nil { note += "，回应用勾选要下载的" }
+        let fraction: Double = queue.count > 1
+            ? Double(succeeded + failed) / Double(queue.count) : -1
+        downloads.updateTelegramActivity(note: note, fraction: fraction)
     }
 
     func cancel() {
@@ -322,6 +342,33 @@ final class TelegramBackgroundDownloader {
                     show?("长时间未选择，已取消 Telegram 下载", false)
                     show = nil
                     return
+                }
+                // 缩略图后补：枚举那一刻气泡封面多半还没加载完（图片自动
+                // 下载又被我们关着，封面靠懒加载慢慢挂），一次性提取全空
+                // 就是 v1.4.15 勾选界面只有占位图标的原因。界面先弹，
+                // 这里每秒补抓缺图的条目、抓到就刷新 pendingChoices，
+                // 最多补 90 轮，抓满即停，不阻塞勾选。
+                if var choices = pendingChoices,
+                   choices.contains(where: { $0.thumbnail == nil }), thumbPolls < 90 {
+                    thumbPolls += 1
+                    let missing = choices.filter { $0.thumbnail == nil }.map(\.mid)
+                    if let raw = try? await browser.webView.evaluateJavaScript(
+                        Self.thumbScript(mids: missing)) as? String,
+                       let data = raw.data(using: .utf8),
+                       let found = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+                        var changed = false
+                        for i in choices.indices where choices[i].thumbnail == nil {
+                            guard let encoded = found[choices[i].mid],
+                                  encoded.hasPrefix("data:image/"),
+                                  let comma = encoded.firstIndex(of: ",") else { continue }
+                            let base64 = String(encoded[encoded.index(after: comma)...])
+                            if base64.count <= 90_000, let thumb = Data(base64Encoded: base64) {
+                                choices[i].thumbnail = thumb
+                                changed = true
+                            }
+                        }
+                        if changed, pendingChoices != nil { pendingChoices = choices }
+                    }
                 }
                 continue
             }
@@ -460,6 +507,8 @@ final class TelegramBackgroundDownloader {
     private func finish(success message: String?) {
         guard !finished else { return }
         finished = true
+        downloads?.endTelegramActivity(finalNote: message, failed: false)
+        downloads = nil
         teardown()
         if let message { show?(message, false) }
         show = nil
@@ -468,6 +517,8 @@ final class TelegramBackgroundDownloader {
     private func finish(failure message: String, url: String) {
         guard !finished else { return }
         finished = true
+        downloads?.endTelegramActivity(finalNote: message, failed: true)
+        downloads = nil
         teardown()
         failure = Failure(message: message, url: url)
         show?(message, true)
@@ -485,6 +536,91 @@ final class TelegramBackgroundDownloader {
         status = nil
         pendingChoices = nil
         selectionDeadline = nil
+    }
+
+    /// 补抓缩略图（等待勾选期间每秒调用，幂等）：枚举时封面多半还没挂载/
+    /// 加载完，这里触发懒加载（滚进视口、loading=eager、补 data-src），
+    /// 已加载的直接画 canvas；img 有地址但没加载完的在页面内 fetch 成
+    /// blob 再画（只 fetch 图片地址，不碰视频源，免得把整个视频拉下来；
+    /// blob 超过 4MB 放弃）。结果缓存在页面里，抓到的以
+    /// {mid: dataURL} 回报 Swift 刷新勾选界面；抓不到就留占位。
+    private static func thumbScript(mids: [String]) -> String {
+        let list = mids.map { $0.filter(\.isNumber) }.filter { !$0.isEmpty }
+            .map { "'\($0)'" }.joined(separator: ",")
+        return #"""
+        (function(){
+          var mids = [\#(list)];
+          var C = window.__cloudnThumbs || (window.__cloudnThumbs = {done: {}, busy: {}, scrolled: {}});
+          function draw(drawable, w, h) {
+            try {
+              if (!w || !h) return '';
+              var scale = Math.min(1, 160 / Math.max(w, h));
+              var canvas = document.createElement('canvas');
+              canvas.width = Math.max(1, Math.round(w * scale));
+              canvas.height = Math.max(1, Math.round(h * scale));
+              canvas.getContext('2d').drawImage(drawable, 0, 0, canvas.width, canvas.height);
+              var data = canvas.toDataURL('image/jpeg', 0.6);
+              return data.length <= 60000 ? data : '';
+            } catch (e) { return ''; }
+          }
+          function itemOf(mid) {
+            var localMid = String(4294967296 + Number(mid));
+            return document.querySelector(
+              '.grouped-item[data-mid="' + localMid + '"], .album-item[data-mid="' + localMid + '"], ' +
+              '.grouped-item[data-message-id="' + mid + '"], .album-item[data-message-id="' + mid + '"], ' +
+              '[data-mid="' + mid + '"], [data-mid="' + localMid + '"], [data-message-id="' + mid + '"]');
+          }
+          var out = {};
+          mids.forEach(function(mid){
+            if (C.done[mid]) { out[mid] = C.done[mid]; return; }
+            var item = itemOf(mid);
+            if (!item) return;
+            if (!C.scrolled[mid]) {
+              C.scrolled[mid] = true;
+              try { item.scrollIntoView({block: 'center'}); } catch (e) {}
+            }
+            var img = null;
+            var imgs = item.querySelectorAll('img');
+            for (var i = 0; i < imgs.length; i++) {
+              try { imgs[i].loading = 'eager'; } catch (e) {}
+              var lazy = imgs[i].getAttribute && imgs[i].getAttribute('data-src');
+              if (lazy && !imgs[i].src) imgs[i].src = lazy;
+              if (!img || (imgs[i].naturalWidth || 0) > (img.naturalWidth || 0)) img = imgs[i];
+            }
+            if (img && img.naturalWidth > 0) {
+              var data = draw(img, img.naturalWidth, img.naturalHeight);
+              if (data) { C.done[mid] = data; out[mid] = data; }
+              return;
+            }
+            var vid = item.querySelector('video');
+            if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
+              var vdata = draw(vid, vid.videoWidth, vid.videoHeight);
+              if (vdata) { C.done[mid] = vdata; out[mid] = vdata; }
+              return;
+            }
+            var src = (img && (img.currentSrc || img.src)) || (vid && vid.poster) || '';
+            if (!src || src.indexOf('data:') === 0 || C.busy[mid]) return;
+            C.busy[mid] = true;
+            fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
+              if (!blob || blob.size > 4000000 || (blob.type && blob.type.indexOf('image') !== 0)) return null;
+              if (typeof createImageBitmap === 'function') return createImageBitmap(blob);
+              return new Promise(function(resolve){
+                var url = URL.createObjectURL(blob);
+                var im = new Image();
+                im.onload = function(){ resolve(im); setTimeout(function(){ URL.revokeObjectURL(url); }, 0); };
+                im.onerror = function(){ URL.revokeObjectURL(url); resolve(null); };
+                im.src = url;
+              });
+            }).then(function(bmp){
+              if (!bmp) return;
+              var data = draw(bmp, bmp.width || bmp.naturalWidth, bmp.height || bmp.naturalHeight);
+              if (data) C.done[mid] = data;
+              if (bmp.close) bmp.close();
+            }).catch(function(){}).then(function(){ C.busy[mid] = false; });
+          });
+          return JSON.stringify(out);
+        })()
+        """#
     }
 
     /// 页面内自动流程（每秒调用一次，幂等）：定位气泡 → 回报相册组 →
@@ -663,7 +799,11 @@ final class TelegramBackgroundDownloader {
             var thumbBudget = 400000;
             function thumbOf(item) {
               if (thumbBudget <= 0) return '';
-              var img = item.querySelector('img');
+              var img = null;
+              var imgs = item.querySelectorAll('img');
+              for (var ii = 0; ii < imgs.length; ii++) {
+                if (!img || (imgs[ii].naturalWidth || 0) > (img.naturalWidth || 0)) img = imgs[ii];
+              }
               var vid = item.querySelector('video');
               var src = (img && (img.currentSrc || img.src)) || (vid && vid.poster) || '';
               if (src.indexOf('data:') === 0) {

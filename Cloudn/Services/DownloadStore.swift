@@ -53,6 +53,15 @@ final class DownloadStore {
     /// 切到后台时更新实时活动的说明
     func enterBackground() { activity.enterBackground(items) }
 
+    /// Telegram 后台直下进度并入同一实时活动（灵动岛/锁屏）
+    func updateTelegramActivity(note: String, fraction: Double) {
+        activity.updateTelegram(note: note, fraction: fraction, items: items)
+    }
+
+    func endTelegramActivity(finalNote: String?, failed: Bool) {
+        activity.endTelegram(finalNote: finalNote, failed: failed, items: items)
+    }
+
     private func apply(_ list: [DownloadItem]) {
         // 引擎在排队调度、落盘时也会推送没有变化的列表：内容相同就不赋值，免得列表页白白重绘。
         // 第一次总要处理（上个进程留下的实时活动要据此结束）
