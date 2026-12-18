@@ -91,6 +91,8 @@ struct SnifferView: View {
                         .padding(.horizontal, 14).padding(.vertical, 8)
                         .background(.bar, in: Capsule())
                         .padding(.top, 10)
+                        // 纯提示不挡点击：查看器右上角三点菜单在它下方区域时也能点
+                        .allowsHitTesting(false)
                     }
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -707,6 +709,9 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             if let body = message.body as? [String: Any] {
                 if body["type"] as? String == "login" {
                     UserDefaults.standard.set(true, forKey: Self.telegramLoggedInKey)
+                } else if body["type"] as? String == "locate" {
+                    // 消息定位结果只更新底部状态条，不弹 toast 打扰
+                    telegramStatus = body["message"] as? String
                 } else if body["type"] as? String == "status" {
                     // 页面侧下载进度/失败（官方下载被 bridge 接住时）：底部状态 + toast，不静默
                     telegramEvent(body["message"] as? String ?? "正在下载…",
@@ -1143,6 +1148,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         var written = [
           ['autoDownload\u0001video', off],
           ['autoDownload\u0001file', off],
+          ['autoDownload\u0001photo', off],
           ['liteMode\u0001video', true]
         ];
         function broadcast(){
@@ -1169,6 +1175,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                   if (s && typeof s === 'object' && s.autoDownload && typeof s.autoDownload === 'object') {
                     s.autoDownload.video = off;
                     s.autoDownload.file = off;
+                    s.autoDownload.photo = off;
                     if (s.liteMode && typeof s.liteMode === 'object') s.liteMode.video = true;
                     store.put(s, 'settings');
                   }
@@ -1188,6 +1195,14 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       // preload=none 并暂停；用户手势点过的气泡/查看器里的播放放行，
       // 不影响点开播放和下载按钮。MutationObserver 随页面关闭即停，无轮询。
       (function(){
+        // 查看器顶栏（三点菜单所在）抬到媒体层之上并保证可点：竖屏大视频的
+        // aspecter 层有时盖住顶栏，菜单看得见点不动。只动层级，不拦事件。
+        try {
+          var style = document.createElement('style');
+          style.textContent = '.media-viewer-topbar, #MediaViewer .MediaViewerHeader { position: relative !important; z-index: 9999 !important; pointer-events: auto !important; }'
+            + '.media-viewer-topbar button, .media-viewer-buttons button { pointer-events: auto !important; }';
+          (document.head || document.documentElement).appendChild(style);
+        } catch (e) {}
         var allowed = new WeakSet();
         var lastGestureAt = 0;
         var lastGestureBox = null;
@@ -1226,10 +1241,24 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           }
           try { el.pause(); } catch (err) {}
         }, true);
+        function lazyImg(img){
+          // 消息图片只加懒加载标记，不摘 src（摘了封面/占位全没、点开也受影响）；
+          // 真正不自动拉原图靠上面的 autoDownload.photo 设置层
+          try {
+            if (img.closest && img.closest('.bubble, .Message') && !inViewer(img)) {
+              if (!img.loading) img.loading = 'lazy';
+              img.decoding = 'async';
+            }
+          } catch (e) {}
+        }
         function scan(root){
           if (!root || root.nodeType !== 1) return;
           if (root.tagName === 'VIDEO' || root.tagName === 'AUDIO') guard(root);
-          if (root.querySelectorAll) root.querySelectorAll('video, audio').forEach(guard);
+          if (root.tagName === 'IMG') lazyImg(root);
+          if (root.querySelectorAll) {
+            root.querySelectorAll('video, audio').forEach(guard);
+            root.querySelectorAll('img').forEach(lazyImg);
+          }
         }
         scan(document.body);
         try {
@@ -1242,27 +1271,50 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       })();
       // 消息级直达：登录进入聊天界面后，点击一个指向原 t.me 消息链接的锚点，
       // 让网页版自己的内部链接处理导航（K 版 window.im → InternalLinkProcessor
-      // 的 MESSAGE/PRIVATE_POST；A 版点击走 deepLinkParser）。有界重试约 12 秒，
-      // 目标消息气泡出现即停；失败保留底部提示手动定位。
+      // 的 MESSAGE/PRIVATE_POST；A 版点击走 deepLinkParser）。
+      // v1.4.7 加固（实测有时跳不过去、杀后台重进才行）：
+      // ① ready 判定更严：聊天列表出现不等于能处理内部链接，还要消息区已渲染
+      //    且 K 版的 window.im 已注册，过早点击会被应用静默忽略；
+      // ② 成功判定更严：旧版「气泡在 DOM 且无高亮」就算到达——目标消息本来就在
+      //    已加载范围时会被误判成功而停手，实际没滚动定位。现在要高亮，或气泡
+      //    真的进入视口才算到达；
+      // ③ 重试拉长到约 45 秒（弱网下消息列表加载慢），页面重新可见/回到前台
+      //    再触发一轮（后台时定时器被节流、点击可能丢失）；
+      // ④ 结果回报原生底部状态条：定位到/没定位到都明说，不让用户猜。
       (function(){
         var target = window.__cloudnTGTarget;
         if (!target) return;
-        var mid = target.split('/').pop();
+        var mid = target.split('?')[0].split('#')[0].replace(/\/$/, '').split('/').pop();
         var done = false;
-        function messagePresent(){
-          // 气泡在 DOM 里还不够（频道最新消息本来就在）：被高亮/定位过才算到达，
-          // 没有高亮标记的版本退回「气泡存在」判定，避免无休止重试
-          var el = document.querySelector('[data-mid="' + mid + '"], [data-message-id="' + mid + '"]');
+        var started = false;
+        function reportLocate(ok){
+          try {
+            handler.postMessage({type: 'locate', message: ok
+              ? '已定位到消息 #' + mid + '，点开图片/视频，点页面里的下载按钮即可保存'
+              : '没定位到消息 #' + mid + '，请在频道里找这条，或点右上角刷新重试'});
+          } catch (e) {}
+        }
+        function targetEl(){
+          return document.querySelector('[data-mid="' + mid + '"], [data-message-id="' + mid + '"]');
+        }
+        function arrived(){
+          var el = targetEl();
           if (!el) return false;
           if (el.classList && (el.classList.contains('is-highlighted') || el.classList.contains('highlighted'))) return true;
-          return !document.querySelector('.bubble.is-highlighted, .Message.highlighted');
+          // 无高亮标记的版本：气泡中心进入视口才算真的滚到了它
+          try {
+            var r = el.getBoundingClientRect();
+            var cy = r.top + r.height / 2;
+            return r.height > 0 && cy > 0 && cy < window.innerHeight;
+          } catch (e) { return false; }
         }
         function clickTarget(){
           try {
             var a = document.createElement('a');
             a.href = target;
             a.textContent = target;
-            a.style.display = 'none';
+            // 不用 display:none（个别处理会跳过隐藏锚点）：移到屏外、不可点
+            a.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;';
             // 只拦默认跳转（别离开网页版），不 stopPropagation，应用自己的处理照常收到
             a.addEventListener('click', function(e){ e.preventDefault(); });
             document.body.appendChild(a);
@@ -1271,29 +1323,64 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             setTimeout(function(){ a.remove(); }, 100);
           } catch (e) {}
         }
+        var delays = [0, 1500, 3500, 7000, 12000, 20000, 30000, 45000];
         function startAttempts(){
-          [0, 1500, 3500, 7000, 12000].forEach(function(delay, i){
+          if (started) return;
+          started = true;
+          delays.forEach(function(delay, i){
             setTimeout(function(){
               if (done) return;
-              if (i > 0 && messagePresent()) { done = true; return; }
+              if (i > 0 && arrived()) { done = true; reportLocate(true); return; }
               clickTarget();
+              // 最后一次点击后再给 3 秒确认，仍没到就明确报失败
+              if (i === delays.length - 1) {
+                setTimeout(function(){
+                  if (done) return;
+                  done = true;
+                  reportLocate(arrived());
+                }, 3000);
+              }
             }, delay);
           });
         }
         function ready(){
           var text = (document.body && document.body.innerText) || '';
           if (/Sign in to Telegram|登录 Telegram|Log in by QR|扫描二维码登录/.test(text)) return false;
-          return !!document.querySelector('#chatlist-container, .chatlist, #MiddleColumn, .ChatList, .bubble, .Message');
+          var chatUI = !!document.querySelector('#chatlist-container, .chatlist, #MiddleColumn, .ChatList');
+          var messages = !!document.querySelector('.bubble, .Message');
+          // K 版内部链接处理没注册好时点击会被忽略：等 window.im 就绪（A 版无此函数，靠点击）
+          var imReady = !/^\/k(\/|$)/.test(location.pathname) || typeof window.im === 'function';
+          return chatUI && messages && imReady;
         }
-        if (ready()) { startAttempts(); return; }
-        // 还没登录/没加载完：等聊天界面出现（扫码登录可能要一会儿），上限 2 分钟
-        var deadline = Date.now() + 120000;
-        var observer = new MutationObserver(function(){
-          if (ready()) { observer.disconnect(); startAttempts(); }
-          else if (Date.now() > deadline) observer.disconnect();
+        function arm(){
+          if (done || started) return;
+          if (ready()) { startAttempts(); return; }
+          // 还没登录/没加载完：等聊天界面真正就绪（扫码登录可能要一会儿），上限 2 分钟
+          var deadline = Date.now() + 120000;
+          var lastCheck = 0;
+          var observer = new MutationObserver(function(){
+            // 全页 DOM 变动很频繁：ready 检查节流到 500ms，别给页面添负担
+            var now = Date.now();
+            if (now - lastCheck < 500) return;
+            lastCheck = now;
+            if (ready()) { observer.disconnect(); startAttempts(); }
+            else if (now > deadline) observer.disconnect();
+          });
+          try { observer.observe(document.documentElement, {childList: true, subtree: true}); } catch (e) {}
+          setTimeout(function(){ observer.disconnect(); }, 120000);
+        }
+        arm();
+        // 回到前台/页面重新可见时再补一轮：后台期间定时器被节流、点击可能丢失，
+        // 这正是「杀后台重进才行」的一种成因。已定位成功就不再触发。
+        document.addEventListener('visibilitychange', function(){
+          if (document.visibilityState !== 'visible' || done) return;
+          if (arrived()) { done = true; reportLocate(true); return; }
+          if (!started) arm();
+          else if (ready()) clickTarget();
         });
-        try { observer.observe(document.documentElement, {childList: true, subtree: true}); } catch (e) {}
-        setTimeout(function(){ observer.disconnect(); }, 120000);
+        window.addEventListener('pageshow', function(){
+          if (!done && ready() && !arrived()) clickTarget();
+        });
       })();
       var blobs = new Map();
       var origCreate = URL.createObjectURL.bind(URL);

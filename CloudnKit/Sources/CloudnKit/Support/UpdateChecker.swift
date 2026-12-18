@@ -22,7 +22,7 @@ public struct AppRelease: Equatable, Sendable, Identifiable {
 
 /// 检查更新：读取 GitHub 仓库的最新正式版，与当前版本号比较
 public enum UpdateChecker {
-    public static let repository = "mengangs/Cloudn"
+    public static let repository = "9178djid/Cloudn"
 
     /// 有更新返回新版本，已是最新返回 nil。includePrerelease 为 true 时预发布版也算
     public static func check(current: String, includePrerelease: Bool = false, client: HTTPClient = .shared,

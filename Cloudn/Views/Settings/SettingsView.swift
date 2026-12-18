@@ -3,10 +3,14 @@ import CloudnKit
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import WebKit
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
     @State private var cacheCleared = false
+    /// 网页缓存估算大小（字节）；nil = 还没算完
+    @State private var webCacheSize: Int64?
+    @State private var clearingWebCache = false
     @State private var pickingFolder = false
     @State private var logCleared = false
     @State private var checking = false
@@ -147,7 +151,7 @@ struct SettingsView: View {
                         .disabled(logCleared)
                     }
 
-                    Section("存储") {
+                    Section {
                         Button("打开下载目录") {
                             // 用「文件」App 打开本应用的文档目录
                             let path = app.downloads.engine.downloadsDirectory.path
@@ -158,6 +162,22 @@ struct SettingsView: View {
                             cacheCleared = true
                         }
                         .disabled(cacheCleared)
+                        LabeledContent("网页缓存") {
+                            if clearingWebCache {
+                                Spinner(size: 16)
+                            } else if let webCacheSize {
+                                Text(webCacheSize > 0 ? "约 " + ByteFormat.string(webCacheSize) : "无")
+                                    .foregroundStyle(Color.ink2)
+                            } else {
+                                Text("计算中…").foregroundStyle(Color.ink2)
+                            }
+                        }
+                        Button("清理网页缓存") { clearWebCache() }
+                            .disabled(clearingWebCache)
+                    } header: {
+                        Text("存储")
+                    } footer: {
+                        Text("网页缓存是内嵌浏览器（Telegram 网页版等）自动下载的图片/媒体缓存，清掉不影响下载列表里的文件，也不退出登录——Cookie 与站点数据保留。")
                     }
 
                     Section {
@@ -185,6 +205,7 @@ struct SettingsView: View {
         }
         .task {
             if let log = Log.fileURL, FileManager.default.fileExists(atPath: log.path) { logFile = log }
+            webCacheSize = await WebCache.estimatedSize()
         }
     }
 }
@@ -201,6 +222,16 @@ extension SettingsView {
               let url = URL(string: scheme + encoded) else { return }
         UIApplication.shared.open(url) { opened in
             if !opened { app.show("没有找到 \(name)，请先安装它或复制软件源地址手动添加", error: true) }
+        }
+    }
+
+    private func clearWebCache() {
+        clearingWebCache = true
+        Task {
+            await WebCache.clear()
+            webCacheSize = await WebCache.estimatedSize()
+            clearingWebCache = false
+            app.show("网页缓存已清理，登录状态保留")
         }
     }
 
@@ -519,3 +550,62 @@ struct PlatformIconStylePicker: View {
     }
 }
 
+
+/// 网页缓存清理：只清 WKWebsiteDataStore 的缓存类数据（磁盘/内存 HTTP 缓存、
+/// 离线应用缓存、Fetch/Cache Storage），不清 Cookie、localStorage、IndexedDB、
+/// SessionStorage 与 Service Worker 注册——Telegram 等站点的登录与设置都在后者里，
+/// 清缓存不能把人登出。下载列表文件不在网页数据里，不受影响。
+enum WebCache {
+    private static let cacheTypes: Set<String> = [
+        WKWebsiteDataTypeDiskCache,
+        WKWebsiteDataTypeMemoryCache,
+        WKWebsiteDataTypeOfflineWebApplicationCache,
+        WKWebsiteDataTypeFetchCache,
+    ]
+
+    static func clear() async {
+        await WKWebsiteDataStore.default().removeData(
+            ofTypes: cacheTypes, modifiedSince: .distantPast)
+    }
+
+    /// WKWebsiteDataStore 不提供缓存大小的公开 API，只能估算沙盒里网页缓存目录的
+    /// 占用（Library/Caches 与 Library/WebKit 下的缓存子目录）。算不到返回 0，
+    /// 界面显示「无/约」字样，不假装精确。IndexedDB（登录/设置所在）不计入。
+    static func estimatedSize() async -> Int64 {
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let library = fm.urls(for: .libraryDirectory, in: .userDomainMask).first else { return 0 }
+            var total: Int64 = 0
+            let roots = [
+                library.appendingPathComponent("Caches", isDirectory: true),
+            ]
+            for root in roots { total += directorySize(root, fm: fm) }
+            // WebKit 目录里只算名字带 Cache 的子目录，避开 IndexedDB/LocalStorage 等站点数据
+            let webkit = library.appendingPathComponent("WebKit", isDirectory: true)
+            if let enumerator = fm.enumerator(
+                at: webkit, includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]) {
+                for case let url as URL in enumerator {
+                    let name = url.lastPathComponent
+                    if name.localizedCaseInsensitiveContains("cache") {
+                        total += directorySize(url, fm: fm)
+                        enumerator.skipDescendants()
+                    }
+                }
+            }
+            return total
+        }.value
+    }
+
+    private static func directorySize(_ url: URL, fm: FileManager) -> Int64 {
+        guard let enumerator = fm.enumerator(
+            at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]) else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if values?.isRegularFile == true { total += Int64(values?.fileSize ?? 0) }
+        }
+        return total
+    }
+}
