@@ -17,7 +17,7 @@ permissions:
 jobs:
   release:
     name: Build & publish
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Resolve tag
         id: tag
