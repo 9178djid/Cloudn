@@ -707,6 +707,10 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             if let body = message.body as? [String: Any] {
                 if body["type"] as? String == "login" {
                     UserDefaults.standard.set(true, forKey: Self.telegramLoggedInKey)
+                } else if body["type"] as? String == "status" {
+                    // 页面侧下载进度/失败（官方下载被 bridge 接住时）：底部状态 + toast，不静默
+                    telegramEvent(body["message"] as? String ?? "正在下载…",
+                                  error: (body["error"] as? NSNumber)?.boolValue ?? false)
                 } else {
                     handleTelegramDownload(body)
                 }
@@ -1187,29 +1191,36 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         var allowed = new WeakSet();
         var lastGestureAt = 0;
         var lastGestureBox = null;
+        // 查看器类名是 media-viewer-whole / media-viewer-movers 等（脚本里同款），
+        // 只写 .media-viewer 匹配不到，v1.4.5 因此把点开的视频也暂停了
+        var viewerSelector = '[class*="media-viewer"], [class*="MediaViewer"], #stories-viewer, #StoryViewer';
         document.addEventListener('pointerdown', function(e){
           lastGestureAt = Date.now();
           var t = e.target;
-          lastGestureBox = (t && t.closest) ? t.closest('.bubble, .Message, [data-mid], [data-message-id], .media-viewer, [class*="MediaViewer"]') : null;
+          lastGestureBox = (t && t.closest) ? t.closest('.bubble, .Message, [data-mid], [data-message-id], ' + viewerSelector) : null;
           var media = (t && t.closest) ? t.closest('video, audio') : null;
           if (media) allowed.add(media);
+          // 在查看器里点任何地方（播放钮/控制条）都放行查看器内的媒体
+          var viewer = (t && t.closest) ? t.closest(viewerSelector) : null;
+          if (viewer) viewer.querySelectorAll('video, audio').forEach(function(m){ allowed.add(m); });
         }, true);
         function inViewer(el){
-          return !!(document.fullscreenElement || (el.closest && el.closest('.media-viewer, [class*="MediaViewer"]')));
+          return !!(document.fullscreenElement || (el.closest && el.closest(viewerSelector)));
         }
         function guard(el){
           try {
+            if (inViewer(el)) return; // 查看器是用户点开的，不设 preload=none、不暂停
             if (el.preload !== 'none') el.preload = 'none';
             el.removeAttribute('autoplay');
-            if (!el.paused && !allowed.has(el) && !inViewer(el)) el.pause();
+            if (!el.paused && !allowed.has(el)) el.pause();
           } catch (e) {}
         }
         document.addEventListener('play', function(e){
           var el = e.target;
           if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
-          if (allowed.has(el)) return;
+          if (allowed.has(el) || inViewer(el)) { allowed.add(el); return; }
           var recent = Date.now() - lastGestureAt < 4000;
-          if (recent && (inViewer(el) || (lastGestureBox && lastGestureBox.contains(el)))) {
+          if (recent && lastGestureBox && lastGestureBox.contains(el)) {
             allowed.add(el);
             return;
           }
@@ -1325,18 +1336,84 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           try { handler.postMessage({type: 'error', id: id, message: String(e && e.message || e)}); } catch (e2) {}
         }
       }
+      function status(message, error){
+        try { handler.postMessage({type: 'status', message: message, error: !!error}); } catch (e) {}
+      }
+      // 脚本若发现 showSaveFilePicker 会走文件句柄直写，绕过 bridge 落不了盘；
+      // WKWebView 里本来就没有，仍明确摘掉，强制走 blob + a[download] 路径
+      try { window.showSaveFilePicker = undefined; } catch (e) {}
+      // 官方下载不一定走 blob：也可能是同源 stream 地址的 a[download]，
+      // 或 window.open 打开下载地址。WKWebView 没有下载委托接这些，
+      // 点了会静默无事发生（v1.4.5 实测）。统一在这里接住：
+      // blob 直接回传，http(s) 地址在页面里 fetch 成 blob 再回传。
+      var fetching = new Set();
+      var recentSaves = new Map();
+      function saveFromURL(href, name){
+        // 合成 click 与真人点击两条拦截可能对同一次下载都触发：3 秒内同地址只存一次
+        var now = Date.now();
+        if (now - (recentSaves.get(href) || 0) < 3000) return true;
+        recentSaves.set(href, now);
+        if (blobs.has(href)) {
+          var blob = blobs.get(href);
+          blobs.delete(href);
+          send(blob, name || '');
+          return true;
+        }
+        if (!/^https?:/i.test(href)) return false;
+        if (fetching.has(href)) return true;
+        fetching.add(href);
+        status('正在下载…');
+        fetch(href, {credentials: 'include'}).then(function(res){
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.blob();
+        }).then(function(blob){
+          fetching.delete(href);
+          if (!blob.size) throw new Error('文件为空');
+          var fileName = name || '';
+          if (!fileName) {
+            try { fileName = decodeURIComponent(new URL(href).pathname.split('/').pop() || ''); } catch (e) {}
+          }
+          send(blob, fileName);
+        }).catch(function(e){
+          fetching.delete(href);
+          status('下载失败：' + String(e && e.message || e) + '，请重试', true);
+        });
+        return true;
+      }
+      function interceptAnchor(a){
+        if (!a || !a.hasAttribute || !a.hasAttribute('download')) return false;
+        var href = a.href || '';
+        if (href.indexOf('blob:') === 0 && !blobs.has(href)) {
+          // blob 已被回收/不是经 bridge 建的：读不回来，明确报错不静默
+          status('下载失败：文件数据已失效，请重新点开再下载', true);
+          return true;
+        }
+        return saveFromURL(href, a.getAttribute('download') || '');
+      }
       var origClick = HTMLAnchorElement.prototype.click;
       HTMLAnchorElement.prototype.click = function(){
+        try { if (interceptAnchor(this)) return; } catch (e) {}
+        return origClick.apply(this, arguments);
+      };
+      // 真人点击 a[download] 不经过 prototype.click，捕获阶段一并接住
+      document.addEventListener('click', function(e){
         try {
-          var href = this.href || '';
-          if (this.hasAttribute('download') && blobs.has(href)) {
-            var blob = blobs.get(href);
-            blobs.delete(href);
-            send(blob, this.getAttribute('download') || '');
-            return;
+          var a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
+          if (a && interceptAnchor(a)) { e.preventDefault(); e.stopPropagation(); }
+        } catch (err) {}
+      }, true);
+      var origOpen = window.open;
+      window.open = function(url){
+        try {
+          if (typeof url === 'string' && (url.indexOf('blob:') === 0 || /\/stream\//.test(url))) {
+            var abs = new URL(url, location.href);
+            // 只接同源的 stream 下载地址，不误拦外站链接
+            if (abs.protocol === 'blob:' || abs.hostname === location.hostname) {
+              if (saveFromURL(abs.href, '')) return null;
+            }
           }
         } catch (e) {}
-        return origClick.apply(this, arguments);
+        return origOpen.apply(this, arguments);
       };
     })();
     """#
