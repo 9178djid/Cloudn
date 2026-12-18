@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.4",
+          "buildVersion": "17",
+          "date": "2026-12-18T09:14:24Z",
+          "localizedDescription": "融合版更新：粘贴 t.me 链接解析直达对应频道（公开频道与私密频道均可，消息编号在底部提示里定位），不用再自己搜；「我的」页视频平台区新增 Telegram 入口，点按打开网页版登录/下载，已登录会显示状态。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.4/Cloudn-v1.4.4.ipa",
+          "size": 9094862,
+          "sha256": "8dc973afb360befde249ac39910f1304e7db005c39488ce541a702fe44f91ae5",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.3",
           "buildVersion": "16",
           "date": "2026-12-18T07:45:59Z",
