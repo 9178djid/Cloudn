@@ -11,15 +11,18 @@
 
 网盘分享、短视频、网页视频、GitHub、磁力链接，一个 App 解析、预览、高速下载。
 
-[![最新版本](https://img.shields.io/github/v/release/mengangs/Cloudn?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=b5532f)](https://github.com/mengangs/Cloudn/releases/latest)
+[![最新版本](https://img.shields.io/github/v/release/9178djid/Cloudn?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=b5532f)](https://github.com/9178djid/Cloudn/releases/latest)
 [![iOS 17+](https://img.shields.io/badge/iOS-17%2B-1f1e1c?logo=apple)](#安装)
 [![SwiftUI](https://img.shields.io/badge/SwiftUI-%E5%8E%9F%E7%94%9F-f05138?logo=swift&logoColor=white)](#参与开发)
-[![CI](https://github.com/mengangs/Cloudn/actions/workflows/ci.yml/badge.svg)](https://github.com/mengangs/Cloudn/actions/workflows/ci.yml)
+[![CI](https://github.com/9178djid/Cloudn/actions/workflows/ci.yml/badge.svg)](https://github.com/9178djid/Cloudn/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-4b5d4f)](LICENSE)
 
 开源免费 · 无广告 · 无服务器 · 所有解析在手机本地完成
 
-[**下载最新版**](https://github.com/mengangs/Cloudn/releases/latest) · [支持的平台](#支持的平台) · [功能一览](#功能一览) · [常见问题](#常见问题)
+> **这是融合版 fork**，原版：[mengangs/Cloudn](https://github.com/mengangs/Cloudn)。与原版的区别只有一处：**新增 Telegram 下载**——粘贴 t.me 链接走网页嗅探时，打开 Telegram 网页版并注入 [Telegram-Media-Downloader](https://github.com/Neet-Nestor/Telegram-Media-Downloader) 脚本，限制保存的图片/视频也能下载，文件存入下载列表（需登录 Telegram 网页版，官方站扫码）。其余功能与原版一致。
+
+
+[**下载最新版**](https://github.com/9178djid/Cloudn/releases/latest) · [支持的平台](#支持的平台) · [功能一览](#功能一览) · [常见问题](#常见问题)
 
 <br>
 
@@ -137,11 +140,11 @@
 
 Cloudn 没有上架 App Store，可以通过以下方式安装：
 
-1. 在 [Releases](https://github.com/mengangs/Cloudn/releases/latest) 下载最新版 `Cloudn-vX.Y.Z.ipa`（附带 `SHA256SUMS.txt` 可校验）；想尝鲜可以在 [Actions](https://github.com/mengangs/Cloudn/actions) 最近一次成功运行的 Artifacts 里取 `Cloudn-unsigned-ipa`。
+1. 在 [Releases](https://github.com/9178djid/Cloudn/releases/latest) 下载最新版 `Cloudn-vX.Y.Z.ipa`（附带 `SHA256SUMS.txt` 可校验）；想尝鲜可以在 [Actions](https://github.com/mengangs/Cloudn/actions) 最近一次成功运行的 Artifacts 里取 `Cloudn-unsigned-ipa`。
 2. IPA 未签名，用 AltStore、SideStore、Sideloadly、TrollStore 等工具签名安装，需要 iOS 17 及以上。
 3. **SideStore / AltStore 订阅源**：可直接添加软件源地址接收更新推送，或安装后在 App 内「设置 › 更新 › 添加侧载软件源」一键导入：
    ```text
-   https://raw.githubusercontent.com/mengangs/Cloudn/main/altstore.json
+   https://raw.githubusercontent.com/9178djid/Cloudn/main/altstore.json
    ```
 4. 以后 App 内「设置 › 检查更新」也会提示新版本，可直接下载。
 
