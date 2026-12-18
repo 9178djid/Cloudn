@@ -480,8 +480,11 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     private(set) var telegramStatus: String?
     /// 原链接指向的会话（公开频道名 / 私密频道数字 ID），直达网页版对应会话
     @ObservationIgnored private let telegramPeer: TelegramPeer?
-    /// 原链接里的消息编号：消息级直达格式未核实，只在提示里告诉用户定位哪条
+    /// 原链接里的消息编号：页面登录后注入原 t.me 链接锚点触发网页版内部链接处理，定位到这条
     @ObservationIgnored private let telegramMessageID: String?
+    /// 原 t.me 消息链接（规范形式）：注入页面点击，WebK 走 InternalLinkProcessor 的
+    /// processMessageLink / PRIVATE_POST，Web A 走 deepLinkParser，都带消息编号导航
+    @ObservationIgnored private let telegramMessageURL: String?
     /// 脚本下载好的临时文件交给界面登记进下载列表；抛错视为保存失败
     @ObservationIgnored var onTelegramFile: (@MainActor (URL, String) async throws -> Void)?
     @ObservationIgnored var onTelegramEvent: (@MainActor (String, Bool) -> Void)?
@@ -490,7 +493,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored private var telegramTransfers: [String: TelegramTransfer] = [:]
 
     var telegramHint: String {
-        let message = telegramMessageID.map { "（消息 #\($0)，在频道里定位到这条）" } ?? ""
+        let message = telegramMessageID.map { "，正在定位消息 #\($0)（没定位到就在频道里找这条）" } ?? ""
         if case .username(let name) = telegramPeer {
             return "已直达频道 @\(name)\(message)，点开图片/视频，点页面里的下载按钮即可保存；未登录请先登录"
         }
@@ -560,6 +563,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         telegramVersionA = telegram?.versionA ?? false
         telegramPeer = telegram?.peer
         telegramMessageID = telegram?.messageID
+        telegramMessageURL = telegram?.messageURL
         currentURL = telegram?.entry ?? url
         let config = WKWebViewConfiguration()
         // 用默认数据存储：在这里登录过的网站下次还在，下载时也能带上它的 Cookie
@@ -573,7 +577,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         if telegramMode {
             // Telegram 模式不注入通用嗅探 / MSE 脚本：它们定时扫描整页 DOM、钩 fetch，
             // 对 webk 这种大型单页应用是负担，也可能干扰它启动；媒体下载由专用脚本负责
-            if let script = Self.telegramScript {
+            if let script = Self.telegramScript(messageURL: telegramMessageURL) {
                 controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
             }
         } else {
@@ -597,9 +601,10 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// Telegram 链接识别：t.me / telegram.me 的消息链接预览页对大文件只给封面，
     /// 改开网页版并直达对应会话（公开 #@username、私密 #-id / #-100id）；默认 K 版，
     /// 用户粘的已是 /a/ 就保留 A 版。邀请链接无法直达，只开网页版首页。
-    /// 消息级直达格式未核实：只直达频道，消息编号留给底部提示
+    /// 带消息编号时另外给出规范 t.me 消息链接：页面登录后注入锚点点击，
+    /// 让网页版自己的内部链接处理导航到那条消息（不编造 hash 格式）
     private static func telegramEntry(for raw: String)
-        -> (entry: String, versionA: Bool, peer: TelegramPeer?, messageID: String?)? {
+        -> (entry: String, versionA: Bool, peer: TelegramPeer?, messageID: String?, messageURL: String?)? {
         guard let url = URL(string: raw), let host = url.host?.lowercased() else { return nil }
         func entry(versionA: Bool, peer: TelegramPeer?) -> String {
             "https://web.telegram.org/\(versionA ? "a" : "k")/" + (peer?.hash(versionA: versionA) ?? "")
@@ -607,28 +612,31 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         switch host {
         case "t.me", "telegram.me", "www.t.me":
             let parts = url.pathComponents.filter { $0 != "/" }
-            guard let first = parts.first else { return (entry(versionA: false, peer: nil), false, nil, nil) }
+            guard let first = parts.first else { return (entry(versionA: false, peer: nil), false, nil, nil, nil) }
             let lower = first.lowercased()
             if lower == "c", parts.count >= 2, parts[1].allSatisfy(\.isNumber) {
                 // 私密频道/群组 t.me/c/<id>[/<msgId>]
                 let peer = TelegramPeer.privateID(parts[1])
                 let messageID = parts.count >= 3 && parts[2].allSatisfy(\.isNumber) ? parts[2] : nil
-                return (entry(versionA: false, peer: peer), false, peer, messageID)
+                let messageURL = messageID.map { "https://t.me/c/\(parts[1])/\($0)" }
+                return (entry(versionA: false, peer: peer), false, peer, messageID, messageURL)
             }
             if lower == "s", parts.count >= 2 {
                 // 公开预览 t.me/s/<username>[/<msgId>]
                 let peer = TelegramPeer.username(parts[1])
                 let messageID = parts.count >= 3 && parts[2].allSatisfy(\.isNumber) ? parts[2] : nil
-                return (entry(versionA: false, peer: peer), false, peer, messageID)
+                let messageURL = messageID.map { "https://t.me/\(parts[1])/\($0)" }
+                return (entry(versionA: false, peer: peer), false, peer, messageID, messageURL)
             }
             // joinchat / +邀请码 / 贴纸包等不是会话名，只开首页
             let reserved = ["joinchat", "addstickers", "addemoji", "addtheme", "proxy", "share", "iv", "auth"]
             if reserved.contains(lower) || first.hasPrefix("+") {
-                return (entry(versionA: false, peer: nil), false, nil, nil)
+                return (entry(versionA: false, peer: nil), false, nil, nil, nil)
             }
             let peer = TelegramPeer.username(first)
             let messageID = parts.count >= 2 && parts[1].allSatisfy(\.isNumber) ? parts[1] : nil
-            return (entry(versionA: false, peer: peer), false, peer, messageID)
+            let messageURL = messageID.map { "https://t.me/\(first)/\($0)" }
+            return (entry(versionA: false, peer: peer), false, peer, messageID, messageURL)
         case "web.telegram.org", "webk.telegram.org", "webz.telegram.org":
             let versionA = host == "webz.telegram.org" || url.path.hasPrefix("/a")
             // 已是网页版链接：保留其 hash 指向的会话（#@username / #-id），切换版本时按格式转换
@@ -642,7 +650,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                     if !id.isEmpty, id.allSatisfy(\.isNumber) { peer = .privateID(id) }
                 }
             }
-            return (entry(versionA: versionA, peer: peer), versionA, peer, nil)
+            return (entry(versionA: versionA, peer: peer), versionA, peer, nil, nil)
         default:
             return nil
         }
@@ -1077,14 +1085,21 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// 脚本下载靠 blob 地址 + a[download] 点击，WKWebView 里不会自己存文件：
     /// bridge 钩住 createObjectURL 记住 blob，拦截下载点击后把文件分片 base64 发回应用落盘。
     /// 官方下载按钮（未限制保存的内容）同样走 blob，一并被接住。
-    static var telegramScript: String? {
+    static func telegramScript(messageURL: String?) -> String? {
         let url = Bundle.main.url(forResource: "tel_download", withExtension: "js")
             ?? Bundle.main.url(forResource: "tel_download", withExtension: "js", subdirectory: "Resources")
         guard let url, let source = try? String(contentsOf: url, encoding: .utf8) else {
             Log.error("Telegram 下载脚本资源缺失")
             return nil
         }
-        return telegramBridgeScript
+        // 目标消息链接以 JSON 字符串传入 bridge（用户名只来自链接路径，仍按不可信输入转义）
+        var config = ""
+        if let messageURL,
+           let data = try? JSONSerialization.data(withJSONObject: [messageURL]),
+           let json = String(data: data, encoding: .utf8) {
+            config = "window.__cloudnTGTarget = \(json)[0];\n"
+        }
+        return config + telegramBridgeScript
             + "\nif (/(^|\\.)telegram\\.org$/.test(location.hostname)) {\n"
             + source
             + "\n}\n"
@@ -1112,6 +1127,163 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           if (ok) { clearInterval(loginTimer); handler.postMessage({type: 'login'}); }
         } catch (e) {}
       }, 3000);
+      // 关闭媒体自动下载（只 K 版）：WebK 设置不在 localStorage，而在 IndexedDB
+      // tweb-common 的 session store 的 settings 键（commonStateStorage），内存里是
+      // Solid store。只写 IDB 本次页面不生效，所以再按它自己的跨标签机制广播
+      // settings written（频道 tweb-settings:<db名>，键用 \u0001 连接深路径），
+      // appStateManager.takeSettingsWrittenElsewhere 会应用到内存。两条都尽力而为：
+      // 结构对不上就跳过，不创建、不乱写。只关视频/文件，图片保留免得满屏模糊占位。
+      (function(){
+        if (!/^\/k(\/|$)/.test(location.pathname)) return;
+        var off = {contacts: false, private: false, groups: false, channels: false};
+        var written = [
+          ['autoDownload\u0001video', off],
+          ['autoDownload\u0001file', off],
+          ['liteMode\u0001video', true]
+        ];
+        function broadcast(){
+          try {
+            ['tweb-settings:tweb-common', 'tweb-settings'].forEach(function(name){
+              var ch = new BroadcastChannel(name);
+              ch.postMessage({eventName: 'written', payload: written});
+              ch.close();
+            });
+          } catch (e) {}
+        }
+        try {
+          var req = indexedDB.open('tweb-common');
+          req.onsuccess = function(){
+            try {
+              var db = req.result;
+              if (!db.objectStoreNames.contains('session')) { db.close(); return; }
+              var tx = db.transaction('session', 'readwrite');
+              var store = tx.objectStore('session');
+              var get = store.get('settings');
+              get.onsuccess = function(){
+                try {
+                  var s = get.result;
+                  if (s && typeof s === 'object' && s.autoDownload && typeof s.autoDownload === 'object') {
+                    s.autoDownload.video = off;
+                    s.autoDownload.file = off;
+                    if (s.liteMode && typeof s.liteMode === 'object') s.liteMode.video = true;
+                    store.put(s, 'settings');
+                  }
+                } catch (e) {}
+              };
+              tx.oncomplete = function(){ db.close(); };
+              tx.onerror = function(){ db.close(); };
+            } catch (e) {}
+          };
+        } catch (e) {}
+        // 应用可能还没装好监听/还没读完设置：有界地补广播两次，之后停
+        broadcast();
+        setTimeout(broadcast, 2000);
+        setTimeout(broadcast, 5000);
+      })();
+      // 自动播放守卫（K/A 都生效，设置层没生效时的兜底）：新增音视频先设
+      // preload=none 并暂停；用户手势点过的气泡/查看器里的播放放行，
+      // 不影响点开播放和下载按钮。MutationObserver 随页面关闭即停，无轮询。
+      (function(){
+        var allowed = new WeakSet();
+        var lastGestureAt = 0;
+        var lastGestureBox = null;
+        document.addEventListener('pointerdown', function(e){
+          lastGestureAt = Date.now();
+          var t = e.target;
+          lastGestureBox = (t && t.closest) ? t.closest('.bubble, .Message, [data-mid], [data-message-id], .media-viewer, [class*="MediaViewer"]') : null;
+          var media = (t && t.closest) ? t.closest('video, audio') : null;
+          if (media) allowed.add(media);
+        }, true);
+        function inViewer(el){
+          return !!(document.fullscreenElement || (el.closest && el.closest('.media-viewer, [class*="MediaViewer"]')));
+        }
+        function guard(el){
+          try {
+            if (el.preload !== 'none') el.preload = 'none';
+            el.removeAttribute('autoplay');
+            if (!el.paused && !allowed.has(el) && !inViewer(el)) el.pause();
+          } catch (e) {}
+        }
+        document.addEventListener('play', function(e){
+          var el = e.target;
+          if (!el || (el.tagName !== 'VIDEO' && el.tagName !== 'AUDIO')) return;
+          if (allowed.has(el)) return;
+          var recent = Date.now() - lastGestureAt < 4000;
+          if (recent && (inViewer(el) || (lastGestureBox && lastGestureBox.contains(el)))) {
+            allowed.add(el);
+            return;
+          }
+          try { el.pause(); } catch (err) {}
+        }, true);
+        function scan(root){
+          if (!root || root.nodeType !== 1) return;
+          if (root.tagName === 'VIDEO' || root.tagName === 'AUDIO') guard(root);
+          if (root.querySelectorAll) root.querySelectorAll('video, audio').forEach(guard);
+        }
+        scan(document.body);
+        try {
+          new MutationObserver(function(mutations){
+            mutations.forEach(function(m){
+              m.addedNodes.forEach(scan);
+            });
+          }).observe(document.documentElement, {childList: true, subtree: true});
+        } catch (e) {}
+      })();
+      // 消息级直达：登录进入聊天界面后，点击一个指向原 t.me 消息链接的锚点，
+      // 让网页版自己的内部链接处理导航（K 版 window.im → InternalLinkProcessor
+      // 的 MESSAGE/PRIVATE_POST；A 版点击走 deepLinkParser）。有界重试约 12 秒，
+      // 目标消息气泡出现即停；失败保留底部提示手动定位。
+      (function(){
+        var target = window.__cloudnTGTarget;
+        if (!target) return;
+        var mid = target.split('/').pop();
+        var done = false;
+        function messagePresent(){
+          // 气泡在 DOM 里还不够（频道最新消息本来就在）：被高亮/定位过才算到达，
+          // 没有高亮标记的版本退回「气泡存在」判定，避免无休止重试
+          var el = document.querySelector('[data-mid="' + mid + '"], [data-message-id="' + mid + '"]');
+          if (!el) return false;
+          if (el.classList && (el.classList.contains('is-highlighted') || el.classList.contains('highlighted'))) return true;
+          return !document.querySelector('.bubble.is-highlighted, .Message.highlighted');
+        }
+        function clickTarget(){
+          try {
+            var a = document.createElement('a');
+            a.href = target;
+            a.textContent = target;
+            a.style.display = 'none';
+            // 只拦默认跳转（别离开网页版），不 stopPropagation，应用自己的处理照常收到
+            a.addEventListener('click', function(e){ e.preventDefault(); });
+            document.body.appendChild(a);
+            if (typeof window.im === 'function') window.im(a);
+            else a.click();
+            setTimeout(function(){ a.remove(); }, 100);
+          } catch (e) {}
+        }
+        function startAttempts(){
+          [0, 1500, 3500, 7000, 12000].forEach(function(delay, i){
+            setTimeout(function(){
+              if (done) return;
+              if (i > 0 && messagePresent()) { done = true; return; }
+              clickTarget();
+            }, delay);
+          });
+        }
+        function ready(){
+          var text = (document.body && document.body.innerText) || '';
+          if (/Sign in to Telegram|登录 Telegram|Log in by QR|扫描二维码登录/.test(text)) return false;
+          return !!document.querySelector('#chatlist-container, .chatlist, #MiddleColumn, .ChatList, .bubble, .Message');
+        }
+        if (ready()) { startAttempts(); return; }
+        // 还没登录/没加载完：等聊天界面出现（扫码登录可能要一会儿），上限 2 分钟
+        var deadline = Date.now() + 120000;
+        var observer = new MutationObserver(function(){
+          if (ready()) { observer.disconnect(); startAttempts(); }
+          else if (Date.now() > deadline) observer.disconnect();
+        });
+        try { observer.observe(document.documentElement, {childList: true, subtree: true}); } catch (e) {}
+        setTimeout(function(){ observer.disconnect(); }, 120000);
+      })();
       var blobs = new Map();
       var origCreate = URL.createObjectURL.bind(URL);
       var origRevoke = URL.revokeObjectURL.bind(URL);
