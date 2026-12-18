@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.10",
+          "buildVersion": "23",
+          "date": "2026-12-18T12:16:10Z",
+          "localizedDescription": "从 v1.4.8 重新修复两个问题：\n\n- 清理网页缓存改回只清媒体与 HTTP 缓存，保留 Telegram 网页版程序缓存，清完能直接打开，不再报 \"Telegram didn't load\"。已经中招的坏页会被持续检测到（约 60 秒内），自动注销 Service Worker、清程序缓存并绕过缓存重新加载；恢复需代理连通。登录状态保留，不影响下载列表。\n- 导出登录凭据：键盘上方「密码」自动填充整段填入口令时，确认框自动同步；也可点「确认框填入与口令相同」。手动逐字输入不自动同步。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.10/Cloudn-v1.4.10.ipa",
+          "size": 9117070,
+          "sha256": "7bd9e6873c76ffd653f23cced9e361029385427ee9181f258982d2eed73704ca",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.9",
           "buildVersion": "22",
           "date": "2026-12-18T11:43:11Z",
