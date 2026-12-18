@@ -724,6 +724,30 @@
     return url ? { url, kind: element.audio.tagName === "AUDIO" ? "audio" : "video" } : null;
   };
 
+  // Cloudn fork: an album viewer can keep several aspecters in the movers
+  // strip; the first in DOM order is not necessarily the one on screen.
+  // Pick the aspecter whose centre is closest to the viewer's centre.
+  const currentWebKAspecter = (viewer) => {
+    const aspecters = Array.from(
+      viewer.querySelectorAll(".media-viewer-movers .media-viewer-aspecter")
+    );
+    if (aspecters.length <= 1) return aspecters[0] || null;
+    const vr = viewer.getBoundingClientRect();
+    const cx = vr.left + vr.width / 2;
+    const cy = vr.top + vr.height / 2;
+    let best = null;
+    let bestDist = Infinity;
+    for (const aspecter of aspecters) {
+      const r = aspecter.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const dx = r.left + r.width / 2 - cx;
+      const dy = r.top + r.height / 2 - cy;
+      const dist = dx * dx + dy * dy;
+      if (dist < bestDist) { bestDist = dist; best = aspecter; }
+    }
+    return best || aspecters[0];
+  };
+
   const downloadCurrentWebKMedia = () => {
     // The toolbar can outlive its media node. Resolve both at click time.
     const viewer = document.querySelector(".media-viewer-whole");
@@ -736,15 +760,28 @@
     );
     if (nativeDownload) {
       nativeDownload.click();
-      return null;
+      // Cloudn fork: distinguish "native download started" from the
+      // null "media not ready yet" below, so the background queue does
+      // not mistake a still-loading video for a started download.
+      return Promise.resolve({ state: "native" });
     }
-    const media = viewer.querySelector(".media-viewer-movers .media-viewer-aspecter");
-    const videoUrl = getMediaSource(media?.querySelector("video"));
+    const media = currentWebKAspecter(viewer);
+    const video = media?.querySelector("video");
+    const videoUrl = getMediaSource(video);
     const imageUrl = getMediaSource(media?.querySelector("img.thumbnail"));
     // Cloudn fork: return the task promise so the background album queue
     // knows when this item failed and can move on to the next one
     // instead of waiting for a no-progress timeout.
     if (videoUrl) return tel_download_video(videoUrl);
+    // Cloudn fork fix: a video item shows its poster (img.thumbnail) before
+    // the video source is attached, especially with auto-download off.
+    // Falling through to the image here saved a 13.8 KB cover jpg instead
+    // of the video (album link, v1.4.14 device test). A video element or
+    // player chrome means this is a video still loading: download nothing
+    // yet and let the caller retry once the source appears.
+    if (video || media?.querySelector(".ckin__player, .default__controls, .video-play")) {
+      return null;
+    }
     if (imageUrl) return tel_download_image(imageUrl);
     return null;
   };
@@ -772,10 +809,13 @@
     );
   const downloadCurrentWebAMedia = () => {
     const media = document.querySelector("#MediaViewer .MediaViewerSlide--active");
-    const videoUrl = getMediaSource(media?.querySelector(".VideoPlayer video"));
+    const video = media?.querySelector(".VideoPlayer video");
+    const videoUrl = getMediaSource(video);
     const imageUrl = getMediaSource(media?.querySelector(".MediaViewerContent > div > img"));
     if (videoUrl) tel_download_video(videoUrl);
-    else if (imageUrl) tel_download_image(imageUrl);
+    // Cloudn fork fix: same poster trap as WebK — a video slide whose source
+    // is not attached yet must not degrade into downloading its cover image.
+    else if (!video && !media?.querySelector(".VideoPlayer") && imageUrl) tel_download_image(imageUrl);
   };
 
   // WebA owns only media discovery and button placement.
@@ -897,9 +937,7 @@
     // All media opened are located in .media-viewer-movers > .media-viewer-aspecter
     const mediaContainer = document.querySelector(".media-viewer-whole");
     if (!mediaContainer) return;
-    const mediaAspecter = mediaContainer.querySelector(
-      ".media-viewer-movers .media-viewer-aspecter"
-    );
+    const mediaAspecter = currentWebKAspecter(mediaContainer);
     const mediaButtons = mediaContainer.querySelector(
       ".media-viewer-topbar .media-viewer-buttons"
     );

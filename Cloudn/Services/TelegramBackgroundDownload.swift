@@ -73,6 +73,11 @@ final class TelegramBackgroundDownloader {
     /// 等待勾选期间后台 webview 保持存活的截止时间，超时自动取消清理
     @ObservationIgnored private var selectionDeadline: Date?
     @ObservationIgnored private var fromGroup = false
+    /// 枚举时每条的预期类型（mid → image/video/file/audio）：驱动查看器
+    /// 就绪判定（视频等视频源、别拿封面图触发）和落盘前校验
+    @ObservationIgnored private var kindByMid: [String: String] = [:]
+    /// 下到封面图已重试过的条目：只重试一次，第二次仍错就明确失败
+    @ObservationIgnored private var coverRetried: Set<String> = []
 
     // 每条媒体单独计的阶段计时，换条目时重置
     @ObservationIgnored private var chatReadyAt: Date?
@@ -119,6 +124,8 @@ final class TelegramBackgroundDownloader {
         truncated = false
         generation = 0
         awaitingFile = false
+        kindByMid = [:]
+        coverRetried = []
         lastName = ""
         lastFailureReason = ""
         currentURL = url
@@ -148,6 +155,26 @@ final class TelegramBackgroundDownloader {
             // 这一条算失败、更不能误杀下一条；导入本身失败在这里计数
             self?.awaitingFile = false
             self?.lastActivity = Date()
+            // 落盘前校验：预期是视频却收到图片文件（扩展名是图片），说明
+            // 抓到的是封面图不是视频本体（v1.4.14 实测下到 13.8 KB 的
+            // jpg）。不登记进列表、不算成功：删掉临时文件，整条重试一次
+            // （generation 递增会先关查看器再重新点开）；第二次仍错就
+            // 明确失败，不静默存错文件。这里不 throw：throw 会经 bridge
+            // 变成错误事件，单条时会被误判整单失败。
+            if let self, self.kindByMid[self.currentMid] == "video",
+               ["jpg", "jpeg", "png", "webp", "avif", "heic", "bmp"]
+                   .contains((name as NSString).pathExtension.lowercased()) {
+                try? FileManager.default.removeItem(at: file)
+                if !self.coverRetried.contains(self.currentMid) {
+                    self.coverRetried.insert(self.currentMid)
+                    self.generation += 1
+                    self.resetItemTimers()
+                    self.status = self.prefix + "下到的是封面图，正在重试下载视频…"
+                } else {
+                    self.itemFailed("下载到的是封面图片，不是视频本体（请打开页面手动试）")
+                }
+                return
+            }
             do {
                 _ = try await downloads.importLocalFile(file, name: name, source: "Telegram", page: url)
             } catch {
@@ -300,7 +327,8 @@ final class TelegramBackgroundDownloader {
             }
             let mid = currentMid
             let raw = try? await browser.webView.evaluateJavaScript(
-                Self.autoStepScript(mid: mid, generation: generation, groupKnown: groupKnown)) as? String
+                Self.autoStepScript(mid: mid, generation: generation, groupKnown: groupKnown,
+                                    kind: kindByMid[mid] ?? "")) as? String
             guard !finished,
                   let raw, let data = raw.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -344,6 +372,7 @@ final class TelegramBackgroundDownloader {
                 }
                 truncated = choices.count > Self.maxGroupItems
                 choices = Array(choices.prefix(Self.maxGroupItems))
+                kindByMid = Dictionary(uniqueKeysWithValues: choices.map { ($0.mid, $0.kind) })
                 groupKnown = true
                 if choices.count > 1 {
                     fromGroup = true
@@ -463,14 +492,17 @@ final class TelegramBackgroundDownloader {
     /// （不依赖下载按钮是否可见/可点，这正是 v1.4.11 顶栏按钮没出现时
     /// 手动路径走不通的原因）。文件消息不进查看器：点一次文件行触发官方
     /// 下载，由 bridge 拦截落盘，不重复点、不等查看器。
-    private static func autoStepScript(mid: String, generation: Int, groupKnown: Bool) -> String {
+    private static func autoStepScript(mid: String, generation: Int, groupKnown: Bool, kind: String) -> String {
         // mid 只来自链接路径且已校验为纯数字，仍按不可信输入只拼数字部分
         let safeMid = mid.filter(\.isNumber)
+        // kind 只取枚举白名单，不把任意字符串拼进脚本
+        let safeKind = ["image", "video", "file", "audio"].contains(kind) ? kind : ""
         return #"""
         (function(){
           var mid = '\#(safeMid)';
           var gen = \#(generation);
           var groupKnown = \#(groupKnown ? "true" : "false");
+          var expectedKind = '\#(safeKind)';
           var S = window.__cloudnAuto;
           if (!S || S.gen !== gen) {
             S = window.__cloudnAuto = {gen: gen, clicks: 0, lastClick: 0, triggered: false,
@@ -504,19 +536,61 @@ final class TelegramBackgroundDownloader {
               }
               return out('opening', 'closing-viewer');
             }
-            var media = viewer.querySelector('video, img.thumbnail, .MediaViewerContent img');
-            var src = media && (media.currentSrc || media.src ||
-              (media.querySelector && media.querySelector('source') && media.querySelector('source').src));
+            // 当前媒体容器：相册查看器的 movers 里可能同时有多个 aspecter，
+            // 第一个不一定是正在看的那个，取中心离查看器中心最近的
+            var aspecters = viewer.querySelectorAll('.media-viewer-movers .media-viewer-aspecter');
+            var scope = viewer;
+            if (aspecters.length === 1) scope = aspecters[0];
+            else if (aspecters.length > 1) {
+              var vr = viewer.getBoundingClientRect();
+              var bestDist = Infinity;
+              for (var ai = 0; ai < aspecters.length; ai++) {
+                var ar = aspecters[ai].getBoundingClientRect();
+                if (!ar.width || !ar.height) continue;
+                var dx = ar.left + ar.width / 2 - (vr.left + vr.width / 2);
+                var dy = ar.top + ar.height / 2 - (vr.top + vr.height / 2);
+                var dist = dx * dx + dy * dy;
+                if (dist < bestDist) { bestDist = dist; scope = aspecters[ai]; }
+              }
+            }
+            var videoEl = scope.querySelector('video');
+            var videoSrc = videoEl && (videoEl.currentSrc || videoEl.src ||
+              (videoEl.querySelector('source') && videoEl.querySelector('source').src));
+            var playerChrome = scope.querySelector('.ckin__player, .default__controls, .VideoPlayer, .video-play');
+            var imgEl = scope.querySelector('img.thumbnail, .MediaViewerContent img');
+            var imgSrc = imgEl && (imgEl.currentSrc || imgEl.src);
+            // 视频条目在视频源挂上之前查看器里只有封面图（img.thumbnail）：
+            // 这时触发下载，脚本会退化成下封面 jpg（v1.4.14 实测 13.8 KB）。
+            // 预期是视频、或查看器里已有 video 元素/播放器控件，就等视频源
+            // 真正出现再触发（打开阶段 120 秒超时兜底），绝不拿封面图顶替。
+            var looksVideo = expectedKind === 'video' || !!videoEl || !!playerChrome;
+            // 误判兜底：预期视频但查看器里长时间只有图片、始终没有 video
+            // 元素/播放器控件，多半是枚举把图片误标成视频（时长标记撞车），
+            // 等满 20 秒就按图片下，别等到打开超时整条失败。真视频只是
+            // 加载慢时若因此下到封面，落盘校验还会重试一次。
+            if (!S.viewerSince) S.viewerSince = Date.now();
+            if (looksVideo && !videoEl && !playerChrome && imgSrc &&
+                Date.now() - S.viewerSince > 20000) looksVideo = false;
+            var src = looksVideo ? videoSrc : imgSrc;
             if (!src) return out('opening');
             S.viewerTriggered = true;
             S.triggered = true;
-            if (typeof window.__cloudnTelDownloadCurrent === 'function') {
+            // K 版走脚本（优先官方按钮、受限分段下载）；A 版查看器脚本的
+            // downloadCurrentWebKMedia 找不到 .media-viewer-whole 会直接
+            // 返回，旧流程却当已触发干等——A 版改走 bridge 直接存媒体源
+            if (viewer.classList && viewer.classList.contains('media-viewer-whole') &&
+                typeof window.__cloudnTelDownloadCurrent === 'function') {
               var promise = window.__cloudnTelDownloadCurrent();
-              if (promise && typeof promise.then === 'function') {
-                promise.then(function(result){
-                  S.downloadState = result && result.state === 'failed' ? 'failed' : 'done';
-                }, function(){ S.downloadState = 'failed'; });
+              if (!promise || typeof promise.then !== 'function') {
+                // 脚本判定媒体还没就绪（如视频源未挂上）：不算已触发，
+                // 下一轮轮询再试，别干等无进度超时
+                S.viewerTriggered = false;
+                S.triggered = false;
+                return out('opening');
               }
+              promise.then(function(result){
+                S.downloadState = result && result.state === 'failed' ? 'failed' : 'done';
+              }, function(){ S.downloadState = 'failed'; });
               return out('downloading', 'script');
             }
             var btn = viewer.querySelector('button.tel-download');
@@ -617,11 +691,23 @@ final class TelegramBackgroundDownloader {
             }
             function entryOf(item, rawMid) {
               var kind = 'image';
+              // 相册里的视频条目在气泡里往往只有封面 img + 时长/播放标记，
+              // 没有 video 元素（自动下载关着、liteMode 时更不会预加载），
+              // 只查 video/.media-video 会把视频误标成图片，勾选界面显示
+              // 图片、后续也按图片触发下载（v1.4.14 实测）。时长标记
+              // .video-time、播放标记和纯时长文本（如 0:12）都算视频信号；
+              // 音频先判，免得语音消息的时长被误认成视频。
+              var durationBadge = false;
+              var badgeEls = item.querySelectorAll('.video-time, .video-play, .duration, [class*="video-time"], [class*="duration"]');
+              for (var bi = 0; bi < badgeEls.length; bi++) {
+                if (/^\d{1,2}:\d{2}(:\d{2})?$/.test((badgeEls[bi].textContent || '').trim())) durationBadge = true;
+              }
               if (item.querySelector('.document, .media-document, .File') ||
                   (item.matches && item.matches('.document, .media-document, .File'))) kind = 'file';
-              else if (item.querySelector('video, .media-video') ||
-                       (item.matches && item.matches('.media-video'))) kind = 'video';
-              else if (item.querySelector('audio, .media-audio')) kind = 'audio';
+              else if (item.querySelector('audio, .media-audio, audio-element')) kind = 'audio';
+              else if (item.querySelector('video, .media-video, .video-time, .video-play, [class*="video-time"], [class*="video-play"]') ||
+                       (item.matches && item.matches('.media-video, .is-video, [class*="is-video"]')) ||
+                       durationBadge) kind = 'video';
               var name = '';
               if (kind === 'file') {
                 var nameEl = item.querySelector('.document-name, .file-name, .FileName, .title');
