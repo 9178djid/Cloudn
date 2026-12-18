@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.3",
+          "buildVersion": "16",
+          "date": "2026-12-18T07:45:59Z",
+          "localizedDescription": "融合版：新增 Telegram 下载。粘贴 t.me 链接走网页嗅探时打开 Telegram 网页版并注入 Telegram-Media-Downloader 脚本，限制保存的图片/视频也能下载，文件存入下载列表。需登录 Telegram 网页版（官方站扫码）。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.3/Cloudn-v1.4.3.ipa",
+          "size": 9080982,
+          "sha256": "7a50808d1f8a6b22b72865fbd3c0f29c17a110fe2c7b05629601f94ddd5c781c",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.2",
           "buildVersion": "15",
           "date": "2026-11-14T07:41:16Z",
