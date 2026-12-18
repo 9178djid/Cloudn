@@ -1146,6 +1146,12 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
            let json = String(data: data, encoding: .utf8) {
             config = "window.__cloudnTGTarget = \(json)[0];\n"
         }
+        // 「连接数（按平台）」里 Telegram 的设置：脚本分段下载按这个数并行
+        // 拉 4MB 分段（见 tel_download.js 的 runTask）。页面打开时读一次，
+        // 改设置后重新打开 Telegram 页/重新粘贴链接生效。默认同其他平台 8。
+        let bySource = UserDefaults.standard.dictionary(forKey: "connectionsBySource") as? [String: Int] ?? [:]
+        let connections = min(16, max(1, DownloadSettings(connectionsBySource: bySource).connections(for: "Telegram")))
+        config += "window.__cloudnTGConnections = \(connections);\n"
         return config + telegramBridgeScript
             + "\nif (/(^|\\.)telegram\\.org$/.test(location.hostname)) {\n"
             + source
@@ -1336,7 +1342,16 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           } catch (e) {}
         }
         function targetEl(){
-          return document.querySelector('[data-mid="' + mid + '"], [data-message-id="' + mid + '"]');
+          // WebK 频道/超级群消息的 data-mid 是内部编码 localMid =
+          // MESSAGE_ID_OFFSET(0x100000000) + 链接里的原始编号（message.mid 即
+          // localMid，album.ts/audio.tsx 都写 dataset.mid = message.mid），
+          // 只按原始编号查永远找不到频道气泡：手动页 im 导航其实已定位，
+          // arrived() 却一直判没到、反复重试最后误报没定位（#9766 实测）；
+          // 后台直下同理 90 秒判死误报已被删除（#527 实测）。两个候选都查；
+          // 相册组内条目是 .grouped-item[data-mid]，同样命中。A 版
+          // data-message-id 是原始编号，保留。
+          var local = String(4294967296 + Number(mid));
+          return document.querySelector('[data-mid="' + mid + '"], [data-mid="' + local + '"], [data-message-id="' + mid + '"]');
         }
         function arrived(){
           var el = targetEl();

@@ -16,7 +16,7 @@ struct PlatformConnectionsView: View {
     @Environment(AppModel.self) private var app
 
     private var sources: [String] {
-        SharePlatform.allCases.map(\.displayName) + VideoPlatform.allCases.map(\.displayName) + ["GitHub", "直链"]
+        SharePlatform.allCases.map(\.displayName) + VideoPlatform.allCases.map(\.displayName) + ["GitHub", "Telegram", "直链"]
     }
 
     var body: some View {
@@ -30,7 +30,7 @@ struct PlatformConnectionsView: View {
                         }
                     }
                 } footer: {
-                    Text("每个任务同时开几条连接，越多越快。默认 \(DownloadSettings().connectionsPerTask) 条；百度、115 对并发敏感，默认最多 2 条。遇到 403 或频繁失败时可调低。")
+                    Text("每个任务同时开几条连接，越多越快。默认 \(DownloadSettings().connectionsPerTask) 条；百度、115 对并发敏感，默认最多 2 条。遇到 403 或频繁失败时可调低。Telegram 是网页版里分段并行下载的连接数，改完重新打开 Telegram 页或重新粘贴链接生效。")
                 }
             }
             .listRowBackground(Color.surface)

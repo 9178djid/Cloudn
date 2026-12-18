@@ -89,6 +89,7 @@ final class TelegramBackgroundDownloader {
         }
         let started = Date()
         var chatReadyAt: Date?
+        var openingSince: Date?
         var loginSince: Date?
         var nomediaPolls = 0
         var lastActivity = Date()
@@ -134,15 +135,20 @@ final class TelegramBackgroundDownloader {
                 loginSince = nil
                 if chatReadyAt == nil { chatReadyAt = Date() }
                 status = browser.telegramStatus ?? "正在定位消息 #\(mid)…"
-                if let ready = chatReadyAt, Date().timeIntervalSince(ready) > 90 {
-                    finish(failure: "没定位到消息 #\(mid)，可能已被删除或无权查看", url: url)
+                // 120 秒：bridge 定位重试到约 45 秒，之后 autoStep 还会补触发
+                // 两轮内部链接导航（隐藏页虚拟列表加载慢时多给机会）。
+                // 文案不武断判「已被删除」：定位不到多半是页面没加载到那条
+                if let ready = chatReadyAt, Date().timeIntervalSince(ready) > 120 {
+                    finish(failure: "定位超时，没找到消息 #\(mid)（页面可能没加载到这条，不一定是被删除）", url: url)
                     return
                 }
             case "opening":
                 loginSince = nil
-                if chatReadyAt == nil { chatReadyAt = Date() }
+                // 打开阶段单独计时：旧版从定位开始算 120 秒，定位耗时久时
+                // 打开媒体只剩零头就被误杀
+                if openingSince == nil { openingSince = Date() }
                 status = "正在打开媒体…"
-                if let ready = chatReadyAt, Date().timeIntervalSince(ready) > 120 {
+                if let since = openingSince, Date().timeIntervalSince(since) > 120 {
                     finish(failure: "媒体打开超时", url: url)
                     return
                 }
@@ -207,7 +213,7 @@ final class TelegramBackgroundDownloader {
         return #"""
         (function(){
           var mid = '\#(safeMid)';
-          var S = window.__cloudnAuto || (window.__cloudnAuto = {clicks: 0, lastClick: 0, triggered: false});
+          var S = window.__cloudnAuto || (window.__cloudnAuto = {clicks: 0, lastClick: 0, triggered: false, locatingSince: 0, lastIm: 0});
           function out(state, detail){ return JSON.stringify({state: state, detail: detail || ''}); }
           var text = (document.body && document.body.innerText) || '';
           var chatUI = !!document.querySelector('#chatlist-container, .chatlist, #MiddleColumn, .ChatList');
@@ -238,12 +244,48 @@ final class TelegramBackgroundDownloader {
             return out('error', 'no-download-path');
           }
           if (S.triggered) return out('downloading', panelText);
-          var el = document.querySelector('[data-mid="' + mid + '"], [data-message-id="' + mid + '"]');
-          if (!el) return out('locating');
+          // WebK 频道/超级群的 data-mid 是内部编码 localMid =
+          // 4294967296(0x100000000) + 原始编号，只查原始编号永远找不到
+          // 频道气泡（v1.4.12 #527 定位失败根因）；相册条目
+          // .grouped-item[data-mid] 同样是编码值。A 版 data-message-id 原始值。
+          var localMid = String(4294967296 + Number(mid));
+          var el = document.querySelector('[data-mid="' + mid + '"], [data-mid="' + localMid + '"], [data-message-id="' + mid + '"]');
+          if (!el) {
+            // 高亮兜底：内部链接导航定位成功时目标气泡/相册条目带
+            // is-highlighted；精确编号没查到（如编码方式再变）时用它，
+            // 高亮只由这次导航产生，不会指到别的消息
+            el = document.querySelector('.bubble.is-highlighted, .grouped-item.is-highlighted, .album-item.is-highlighted');
+          }
+          if (!el) {
+            if (!S.locatingSince) S.locatingSince = Date.now();
+            // bridge 的定位重试约 45 秒结束；隐藏页虚拟列表没加载到目标时
+            // 之后每 25 秒补触发一轮内部链接导航，让 WebK 重新跳到那条
+            // 并加载周围消息（Swift 侧 120 秒总超时兜底，不无限重试）
+            var targetURL = window.__cloudnTGTarget;
+            if (targetURL && Date.now() - S.locatingSince > 50000 && Date.now() - S.lastIm > 25000 &&
+                document.querySelector('.bubble, .Message')) {
+              S.lastIm = Date.now();
+              try {
+                var a = document.createElement('a');
+                a.href = targetURL;
+                a.textContent = targetURL;
+                a.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;';
+                a.addEventListener('click', function(e){ e.preventDefault(); });
+                document.body.appendChild(a);
+                if (typeof window.im === 'function') window.im(a);
+                else a.click();
+                setTimeout(function(){ a.remove(); }, 100);
+              } catch (e) {}
+            }
+            return out('locating');
+          }
+          S.locatingSince = 0;
           var selectors = ['.media-photo', '.media-video', '.media-document', '.document',
                            'video', 'img.thumbnail', '.MessageMedia'];
           var target = null;
+          // 相册条目本身可能就是媒体容器：先看 el 自己，再看子元素
           for (var i = 0; i < selectors.length; i++) {
+            if (el.matches && el.matches(selectors[i])) { target = el; break; }
             target = el.querySelector(selectors[i]);
             if (target) break;
           }

@@ -531,33 +531,97 @@
       let offset = 0;
       let total = null;
       let mime;
-      do {
-        const part = await fetchMediaPart(task.url, offset, total, task.kind, {
-          signal: task.controller.signal,
+      const renderProgress = (received, size) => {
+        task.received = received;
+        task.total = size;
+        if ((!task.renderedBytes && received) || performance.now() - task.renderedAt >= 100 || received === size) {
+          renderTask(task);
+        } else if (!task.progressTimer) {
+          task.progressTimer = setTimeout(() => {
+            task.progressTimer = null;
+            renderTask(task);
+          }, 100);
+        }
+      };
+      // Cloudn fork: parallel part downloads. The app injects
+      // window.__cloudnTGConnections from Settings > 连接数（按平台）>
+      // Telegram (default 8, clamped 1-16); that many 4MB Range parts are
+      // fetched concurrently and reassembled in order. First part stays
+      // sequential to learn total size/mime (and covers servers that ignore
+      // Range and return the whole file). The writable-stream path must
+      // write in order, so it stays sequential.
+      const connections = Math.min(16, Math.max(1,
+        Math.floor(Number(window.__cloudnTGConnections) || 8)));
+      const fetchPart = (partOffset, signal, onProgress) => fetchMediaPart(
+        task.url, partOffset, total, task.kind, {
+          signal,
           write: writable ? (chunk) => writable.write(chunk) : undefined,
-          onProgress: (received, size) => {
-            task.received = received;
-            task.total = size;
-            if ((!task.renderedBytes && received) || performance.now() - task.renderedAt >= 100 || received === size) {
-              renderTask(task);
-            } else if (!task.progressTimer) {
-              task.progressTimer = setTimeout(() => {
-                task.progressTimer = null;
-                renderTask(task);
-              }, 100);
-            }
-          },
+          onProgress,
         });
+      const first = await fetchPart(0, task.controller.signal, renderProgress);
+      checkCancelled();
+      if (!writable) parts.push(first.blob);
+      offset = first.nextOffset;
+      total = first.totalSize;
+      mime = first.mime;
+      task.fileName = getDownloadFileName(task.url, mime, task.kind);
+      renderProgress(offset, total);
+      if (offset < total && !writable && connections > 1) {
+        const offsets = [];
+        for (let o = offset; o < total; o += DOWNLOAD_CHUNK_SIZE) offsets.push(o);
+        const blobs = new Array(offsets.length);
+        const receivedByPart = new Array(offsets.length).fill(0);
+        let parallelReceived = 0;
+        const baseReceived = offset;
+        // One part failing (or the user cancelling) aborts the rest instead
+        // of letting every worker run to completion
+        const linked = new AbortController();
+        const abortLinked = () => linked.abort(task.controller.signal.reason);
+        if (task.controller.signal.aborted) abortLinked();
+        else task.controller.signal.addEventListener("abort", abortLinked, { once: true });
+        let nextIndex = 0;
+        const worker = async () => {
+          while (nextIndex < offsets.length) {
+            const index = nextIndex++;
+            const partOffset = offsets[index];
+            try {
+              const part = await fetchPart(partOffset, linked.signal, (received, size) => {
+                const value = Math.max(0, received - partOffset);
+                parallelReceived += value - receivedByPart[index];
+                receivedByPart[index] = value;
+                renderProgress(baseReceived + parallelReceived, size);
+              });
+              blobs[index] = part.blob;
+              parallelReceived += (part.nextOffset - partOffset) - receivedByPart[index];
+              receivedByPart[index] = part.nextOffset - partOffset;
+            } catch (error) {
+              linked.abort(error);
+              throw error;
+            }
+          }
+        };
+        try {
+          await Promise.all(Array.from(
+            { length: Math.min(connections, offsets.length) }, worker));
+        } finally {
+          task.controller.signal.removeEventListener("abort", abortLinked);
+        }
         checkCancelled();
-        if (!writable) parts.push(part.blob);
-        offset = part.nextOffset;
-        total = part.totalSize;
-        mime = part.mime;
-        task.fileName = getDownloadFileName(task.url, mime, task.kind);
-        task.received = offset;
-        task.total = total;
-        renderTask(task);
-      } while (offset < total);
+        parts.push(...blobs);
+        offset = total;
+        renderProgress(offset, total);
+      } else {
+        while (offset < total) {
+          const part = await fetchPart(offset, task.controller.signal, renderProgress);
+          checkCancelled();
+          if (!writable) parts.push(part.blob);
+          offset = part.nextOffset;
+          total = part.totalSize;
+          mime = part.mime;
+          task.fileName = getDownloadFileName(task.url, mime, task.kind);
+          renderProgress(offset, total);
+        }
+      }
       checkCancelled();
       task.state = "saving";
       renderTask(task);
