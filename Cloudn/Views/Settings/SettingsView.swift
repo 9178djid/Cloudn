@@ -177,7 +177,7 @@ struct SettingsView: View {
                     } header: {
                         Text("存储")
                     } footer: {
-                        Text("网页缓存是内嵌浏览器（Telegram 网页版等）自动下载的图片/媒体缓存，连同网页程序缓存一起清，清掉不影响下载列表里的文件，也不退出登录——Cookie 与站点数据保留；下次打开网页版会重新下载程序文件，稍慢一点。")
+                        Text("网页缓存是内嵌浏览器（Telegram 网页版等）自动下载的图片/媒体缓存。只清媒体与 HTTP 缓存，保留网页程序缓存，清掉不影响下载列表里的文件，也不退出登录。")
                     }
 
                     Section {
@@ -562,35 +562,43 @@ struct PlatformIconStylePicker: View {
 }
 
 
-/// 网页缓存清理：清 WKWebsiteDataStore 的缓存类数据（磁盘/内存 HTTP 缓存、
-/// 离线应用缓存、Fetch/Cache Storage）连同 Service Worker 注册，不清 Cookie、
-/// localStorage、IndexedDB、SessionStorage——Telegram 等站点的登录与设置都在
-/// 后者里，清缓存不能把人登出。下载列表文件不在网页数据里，不受影响。
-/// Service Worker 必须一起清：v1.4.8 只清缓存不清 SW，SW 残留与被清掉的程序
-/// chunk 对不上，Telegram K 版反复报 "didn't load / could not be downloaded"，
-/// 刷新也救不回来。连 SW 一起清，网页版下次打开完整重新下载程序文件即可。
-/// （按 URL 只清媒体缓存做不到：WKWebsiteDataStore 只能按数据类型清。）
+/// 网页缓存清理：手动清理只清磁盘/内存 HTTP 缓存与离线应用缓存，保留
+/// Fetch/Cache Storage 与 Service Worker——Telegram 网页版的程序文件就存在
+/// 那里，清掉一半会让 SW 与 chunk 对不上、反复报 "didn't load"，且重下程序
+/// 文件要连通 web.telegram.org，没开代理时根本恢复不了（v1.4.8/1.4.9 实测）。
+/// 不清 Cookie、localStorage、IndexedDB、SessionStorage，登录与设置保留；
+/// 下载列表文件不在网页数据里，不受影响。
+/// clearAllForRecovery 是坏页自愈专用：连程序缓存一起全清后完整重下。
 enum WebCache {
     private static let cacheTypes: Set<String> = [
         WKWebsiteDataTypeDiskCache,
         WKWebsiteDataTypeMemoryCache,
         WKWebsiteDataTypeOfflineWebApplicationCache,
+    ]
+    private static let recoveryTypes: Set<String> = cacheTypes.union([
         WKWebsiteDataTypeFetchCache,
         WKWebsiteDataTypeServiceWorkerRegistrations,
-    ]
+    ])
+
+    /// 坏页自愈专用：连程序缓存一起清，之后必须完整重新下载程序文件
+    @MainActor
+    static func clearAllForRecovery() async -> Bool { await clear(types: recoveryTypes) }
 
     /// 返回是否确认清完。WKWebsiteDataStore 是 @MainActor 类，必须在主线程调，
     /// 后台线程调用会让 WebKit 崩溃带走整个 App（v1.4.7 闪退根因）。
     /// 带超时兜底：WebKit 若迟迟不回调，不让界面一直转圈，报失败让用户重试。
     @MainActor
-    static func clear() async -> Bool {
+    static func clear() async -> Bool { await clear(types: cacheTypes) }
+
+    @MainActor
+    private static func clear(types: Set<String>) async -> Bool {
         // 不用 withTaskGroup 做超时：它会等所有子任务结束才返回，而 removeData
         // 不响应取消，超时就形同虚设。用一次性 continuation 竞速，先到者胜，
         // 迟到的回调直接忽略（WebKit 那边照常清完，不受影响）。
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             let gate = ResumeOnce(continuation)
             WKWebsiteDataStore.default().removeData(
-                ofTypes: cacheTypes, modifiedSince: .distantPast) {
+                ofTypes: types, modifiedSince: .distantPast) {
                 gate.resume(true)
             }
             Task {

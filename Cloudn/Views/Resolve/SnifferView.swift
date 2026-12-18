@@ -491,8 +491,9 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored var onTelegramFile: (@MainActor (URL, String) async throws -> Void)?
     @ObservationIgnored var onTelegramEvent: (@MainActor (String, Bool) -> Void)?
     @ObservationIgnored private var telegramBlankTask: Task<Void, Never>?
-    /// 程序缓存自愈是否已触发过：只清一次防循环，清完还坏就交回用户手动处理
-    @ObservationIgnored private var telegramCacheHealed = false
+    /// 程序缓存自愈已尝试次数：本会话最多两次，防循环；不设跨会话冷却，
+    /// 免得第一次因没开代理失败后一小时内再也不恢复
+    @ObservationIgnored private var telegramCacheHealAttempts = 0
     /// 正在经 JS bridge 回传的文件：编号 → 临时文件
     @ObservationIgnored private var telegramTransfers: [String: TelegramTransfer] = [:]
 
@@ -865,41 +866,52 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         return name.isEmpty || name == "." || name == ".." ? "telegram-file" : name
     }
 
-    /// 加载完成后过几秒看页面有没有真正渲染出内容；还是空白就亮出白屏卡片（代理 / 版本问题）
+    /// 加载完成后持续一段时间看页面状态：坏页（程序缓存损坏）可能在 chunk
+    /// 加载超时后才出现，单次检查会错过（v1.4.9 实测自愈没触发）。有界轮询
+    /// 约 60 秒：出现聊天列表/登录表单即健康停查；出现坏页文案就自愈恢复。
     private func scheduleTelegramBlankCheck() {
         guard telegramMode else { return }
         telegramBlankTask?.cancel()
         telegramBlankTask = Task { [weak self] in
-            // 弱网/代理慢时 webk 首屏可能十几秒才渲染：等 10 秒，空白再等 5 秒复查，避免误判
-            for delay in [10, 5] {
+            // 累计约 3/6/10/15/22/32/45/60 秒各查一次，页面关掉/换页即取消
+            for delay in [3, 3, 4, 5, 7, 10, 13, 15] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard let self, !Task.isCancelled, !self.isShutDown, !self.loading else { return }
-                // -2 = 网页版程序缓存损坏页（清缓存清一半的后遗症）：SW 残留与被清的
-                // chunk 对不上，页面自己刷新救不回来，要连 SW 一起清再重载
-                let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').trim();if(/Telegram didn't load/i.test(t)&&/could not be downloaded/i.test(t))return -2;var els=b.querySelectorAll('button,input,canvas,img,a').length;return t.length+els*10;})()"
+                // -2 坏页；2 健康（聊天列表或登录表单）；1 有内容但未确认；0 空白
+                // 文案先归一化弯引号再匹配，免得 didn't 的 ’ 让正则落空
+                let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').replace(/[\u2018\u2019]/g,\"'\").toLowerCase();if(t.indexOf(\"telegram didn't load\")>=0&&t.indexOf('could not be downloaded')>=0)return -2;if(document.querySelector('#chatlist-container,.chatlist,#MiddleColumn,.ChatList,input[type=password]'))return 2;if(/sign in to telegram|log in by qr/.test(t))return 2;var els=b.querySelectorAll('button,input,canvas,img,a').length;return (t.trim().length+els*10)>0?1:0;})()"
                 let score = (try? await self.webView.evaluateJavaScript(probe) as? NSNumber)?.intValue ?? -1
                 if score == -2 {
-                    // 冷启动防循环：一小时内自愈过就不再自动清（多半是网络/代理问题，
-                    // 反复清缓存只会让每次打开都重下程序文件）
-                    let lastHeal = UserDefaults.standard.double(forKey: "cloudn.telegramCacheHealAt")
-                    if self.telegramCacheHealed || Date().timeIntervalSince1970 - lastHeal < 3600 {
-                        self.telegramStatus = "网页版程序缓存仍损坏，请到设置里点一次「清理网页缓存」后重开，或换 A 版"
-                    } else {
-                        self.telegramCacheHealed = true
-                        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "cloudn.telegramCacheHealAt")
-                        self.telegramStatus = "网页版程序缓存损坏，正在清理并重新加载…"
-                        _ = await WebCache.clear()
-                        guard !self.isShutDown else { return }
-                        self.webView.reload()
-                    }
+                    await self.healTelegramCache()
                     return
                 }
-                if score > 0 {
+                if score == 2 {
                     await self.detectTelegramLogin()
                     return
                 }
-                if delay == 5 { self.telegramBlank = true }
+                if delay == 15 && score <= 0 { self.telegramBlank = true }
             }
+        }
+    }
+
+    /// 坏页恢复：先在页面里注销 Service Worker 并删 Cache Storage（原生按类型
+    /// 清未必清得掉当前页已接管的 SW），再原生全清程序缓存，最后绕过本地缓存
+    /// 重新加载当前地址，让程序文件完整重下。登录数据（Cookie/IndexedDB）不清。
+    private func healTelegramCache() async {
+        guard telegramCacheHealAttempts < 2 else {
+            telegramStatus = "网页版仍加载失败：请确认代理已开（程序文件需重新下载），或换 A 版"
+            return
+        }
+        telegramCacheHealAttempts += 1
+        telegramStatus = "网页版程序缓存损坏，正在清理并重新加载（需代理连通）…"
+        let js = "(async function(){try{if('serviceWorker' in navigator){var rs=await navigator.serviceWorker.getRegistrations();await Promise.all(rs.map(function(r){return r.unregister();}));}}catch(e){}try{if(window.caches){var ks=await caches.keys();await Promise.all(ks.map(function(k){return caches.delete(k);}));}}catch(e){}return true;})()"
+        _ = try? await webView.evaluateJavaScript(js)
+        _ = await WebCache.clearAllForRecovery()
+        guard !isShutDown else { return }
+        if let target = URL(string: currentURL) {
+            webView.load(URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60))
+        } else {
+            webView.reload()
         }
     }
 

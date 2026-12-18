@@ -41,6 +41,11 @@ struct AuthExportView: View {
                             Text(file.lastPathComponent)
                         }
                     } else {
+                        if passphrase.count >= 6 && confirm != passphrase {
+                            Section {
+                                Button("确认框填入与口令相同") { confirm = passphrase }
+                            }
+                        }
                         Section {
                             Button { generate() } label: {
                                 HStack(spacing: 8) {
@@ -69,7 +74,15 @@ struct AuthExportView: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
         }
         // 改了任一口令，之前生成的文件就不再对应当前口令：作废并删掉，要重新生成
-        .onChange(of: passphrase) { discardFile() }
+        .onChange(of: passphrase) { old, new in
+            discardFile()
+            // 键盘上方「密码」自动填充只填第一行（侧载 App 无关联域名，
+            // textContentType 两行同填不生效）。整段填入的特征是单次新增
+            // 多个字符；手动逐字输入每次只加 1 个，不触发同步，确认仍有效。
+            // 粘贴同理视为有意整段填入。确认框已有手动内容时不覆盖。
+            let bulkFilled = new.count >= 6 && new.count - old.count >= 4 && new.hasPrefix(old)
+            if bulkFilled && (confirm.isEmpty || confirm == old) { confirm = new }
+        }
         .onChange(of: confirm) { discardFile() }
         // 临时目录里的备份文件不留在本机
         .onDisappear { discardFile() }
