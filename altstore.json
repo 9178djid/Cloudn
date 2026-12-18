@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.6",
+          "buildVersion": "19",
+          "date": "2026-12-18T10:21:18Z",
+          "localizedDescription": "融合版修复：点开 Telegram 视频能正常播放（上一版防自动播放误伤了查看器）；点「下载」直接存进 Cloudn 下载列表——官方下载和脚本下载都接住，下载中有状态提示，失败会明确报错，不再点了没反应。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.6/Cloudn-v1.4.6.ipa",
+          "size": 9099058,
+          "sha256": "56b5c3c41b46969fcb8cd570416ab37fac8d92f99443baa17ab6e549a024d183",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.5",
           "buildVersion": "18",
           "date": "2026-12-18T09:54:19Z",
