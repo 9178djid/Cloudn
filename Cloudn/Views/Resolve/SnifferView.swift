@@ -1493,6 +1493,19 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       // blob 直接回传，http(s) 地址在页面里 fetch 成 blob 再回传。
       var fetching = new Set();
       var recentSaves = new Map();
+      // stream 地址最后一段是编码后的元数据 JSON（含 fileName），
+      // 直接拿它当文件名会丢掉 IPA 等文件的名字和扩展名
+      function streamFileName(href){
+        try {
+          var seg = decodeURIComponent(new URL(href).pathname.split('/').pop() || '');
+          try {
+            var meta = JSON.parse(seg);
+            if (meta && typeof meta.fileName === 'string' && meta.fileName) return meta.fileName;
+          } catch (e) {}
+          if (/\.[a-z0-9]{2,5}$/i.test(seg)) return seg;
+        } catch (e) {}
+        return '';
+      }
       function saveFromURL(href, name){
         // 合成 click 与真人点击两条拦截可能对同一次下载都触发：3 秒内同地址只存一次
         var now = Date.now();
@@ -1501,23 +1514,49 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         if (blobs.has(href)) {
           var blob = blobs.get(href);
           blobs.delete(href);
-          send(blob, name || '');
+          send(blob, name || streamFileName(href));
           return true;
         }
         if (!/^https?:/i.test(href)) return false;
         if (fetching.has(href)) return true;
         fetching.add(href);
-        status('正在下载…');
-        fetch(href, {credentials: 'include'}).then(function(res){
+        var fileName = name || streamFileName(href);
+        status('正在下载 ' + (fileName || '文件') + '…');
+        fetch(href, {credentials: 'include'}).then(async function(res){
           if (!res.ok) throw new Error('HTTP ' + res.status);
-          return res.blob();
+          if (!fileName) {
+            var cd = res.headers.get('content-disposition') || '';
+            cd.split(';').forEach(function(part){
+              part = part.trim();
+              if (part.indexOf('filename*=') === 0) {
+                try { fileName = decodeURIComponent(part.slice(10).replace(/^UTF-8''/i, '')); } catch (e) {}
+              } else if (part.indexOf('filename=') === 0 && !fileName) {
+                fileName = part.slice(9).replace(/^"|"$/g, '');
+              }
+            });
+          }
+          // 流式读取并报进度：大文件（IPA 等）整包 blob 等待期间状态不变，
+          // 后台直下会误判无进度超时；有进度也让用户知道下到哪了
+          var total = Number(res.headers.get('content-length')) || 0;
+          if (!res.body || !res.body.getReader) return res.blob();
+          var reader = res.body.getReader();
+          var chunks = [], received = 0, lastStatus = 0;
+          while (true) {
+            var step = await reader.read();
+            if (step.done) break;
+            chunks.push(step.value);
+            received += step.value.byteLength;
+            if (Date.now() - lastStatus > 1000) {
+              lastStatus = Date.now();
+              status('正在下载 ' + (fileName || '文件') + ' · ' +
+                (received / 1048576).toFixed(1) + ' MB' +
+                (total > 0 ? ' / ' + (total / 1048576).toFixed(1) + ' MB' : ''));
+            }
+          }
+          return new Blob(chunks, {type: res.headers.get('content-type') || ''});
         }).then(function(blob){
           fetching.delete(href);
           if (!blob.size) throw new Error('文件为空');
-          var fileName = name || '';
-          if (!fileName) {
-            try { fileName = decodeURIComponent(new URL(href).pathname.split('/').pop() || ''); } catch (e) {}
-          }
           send(blob, fileName);
         }).catch(function(e){
           fetching.delete(href);

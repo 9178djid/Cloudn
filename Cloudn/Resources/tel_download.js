@@ -736,13 +736,17 @@
     );
     if (nativeDownload) {
       nativeDownload.click();
-      return;
+      return null;
     }
     const media = viewer.querySelector(".media-viewer-movers .media-viewer-aspecter");
     const videoUrl = getMediaSource(media?.querySelector("video"));
     const imageUrl = getMediaSource(media?.querySelector("img.thumbnail"));
-    if (videoUrl) tel_download_video(videoUrl);
-    else if (imageUrl) tel_download_image(imageUrl);
+    // Cloudn fork: return the task promise so the background album queue
+    // knows when this item failed and can move on to the next one
+    // instead of waiting for a no-progress timeout.
+    if (videoUrl) return tel_download_video(videoUrl);
+    if (imageUrl) return tel_download_image(imageUrl);
+    return null;
   };
 
   // Cloudn fork hook: background auto-download triggers the same path as
