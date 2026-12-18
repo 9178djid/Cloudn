@@ -6,7 +6,8 @@ import UIKit
 /// Telegram 消息链接后台直下：粘贴 t.me/<频道>/<消息编号> 后不打开 Telegram 页面，
 /// 用隐藏的 WKWebView（复用 SnifferBrowser 的网页版会话、脚本注入与定位逻辑）
 /// 在应用内自动完成「定位消息 → 点开媒体 → 触发脚本下载 → 分片回传进下载列表」。
-/// 链接指向相册组时把组内全部媒体按顺序逐个下载，前一个进列表再下一个；
+/// 链接指向相册组时先枚举组内全部媒体让用户勾选（默认全选），确认后只把
+/// 勾选的按顺序逐个下载，前一个进列表再下一个；单个媒体不弹选择、直接下载；
 /// 文件消息（IPA 等 document）点击后不进查看器，走官方下载拦截进列表。
 /// 用户只在下载列表看到进度卡片，可取消；失败给出「打开页面手动下」兜底。
 /// 同一时间只跑一个，重复粘贴直接提示拒绝，不排队、不留后台常驻，结束即销毁。
@@ -19,9 +20,33 @@ final class TelegramBackgroundDownloader {
         let url: String
     }
 
+    /// 枚举到的一个媒体，供选择界面勾选
+    struct MediaChoice: Identifiable, Equatable {
+        let mid: String
+        /// image / video / file / audio
+        let kind: String
+        /// 气泡缩略图（页面内转的小尺寸 JPEG）；拿不到时为 nil，界面用类型占位
+        let thumbnail: Data?
+        /// 文件消息的文件名（有则显示）
+        let name: String
+        var id: String { mid }
+        var kindLabel: String {
+            switch kind {
+            case "video": return "视频"
+            case "file": return "文件"
+            case "audio": return "音频"
+            default: return "图片"
+            }
+        }
+    }
+
     private(set) var running = false
     private(set) var status: String?
     private(set) var failure: Failure?
+    /// 非空表示已枚举到多个媒体、正等用户勾选（下载列表据此弹选择界面）
+    private(set) var pendingChoices: [MediaChoice]?
+    /// 相册超过上限被截断时选择界面要说明
+    private(set) var choicesTruncated = false
 
     @ObservationIgnored private var browser: SnifferBrowser?
     @ObservationIgnored private var holder: UIView?
@@ -45,6 +70,9 @@ final class TelegramBackgroundDownloader {
     @ObservationIgnored private var lastFailureReason = ""
     @ObservationIgnored private var originalMid = ""
     @ObservationIgnored private var currentURL = ""
+    /// 等待勾选期间后台 webview 保持存活的截止时间，超时自动取消清理
+    @ObservationIgnored private var selectionDeadline: Date?
+    @ObservationIgnored private var fromGroup = false
 
     // 每条媒体单独计的阶段计时，换条目时重置
     @ObservationIgnored private var chatReadyAt: Date?
@@ -63,7 +91,10 @@ final class TelegramBackgroundDownloader {
     }
 
     private var prefix: String {
-        queue.count > 1 ? "相册第 \(index + 1)/\(queue.count) 个 · " : ""
+        if fromGroup, !queue.isEmpty {
+            return "已选 \(queue.count) 个 · 第 \(index + 1)/\(queue.count) 个 · "
+        }
+        return queue.count > 1 ? "相册第 \(index + 1)/\(queue.count) 个 · " : ""
     }
 
     func start(url: String, downloads: DownloadStore, show: @escaping (String, Bool) -> Void) {
@@ -72,6 +103,10 @@ final class TelegramBackgroundDownloader {
             return
         }
         failure = nil
+        pendingChoices = nil
+        choicesTruncated = false
+        selectionDeadline = nil
+        fromGroup = false
         self.show = show
         finished = false
         running = true
@@ -139,10 +174,27 @@ final class TelegramBackgroundDownloader {
 
     func cancel() {
         guard running else { return }
+        let selecting = pendingChoices != nil
         let remaining = queue.count > 1 && index + 1 < queue.count
         finish(success: nil)
-        show?(remaining ? "已取消 Telegram 下载，剩余媒体未下载" : "已取消 Telegram 下载", false)
+        show?(selecting ? "已取消，未下载任何媒体"
+              : remaining ? "已取消 Telegram 下载，剩余媒体未下载" : "已取消 Telegram 下载", false)
         show = nil
+    }
+
+    /// 用户勾选确认：只下载选中的（保持相册顺序），其余不下
+    func confirmSelection(_ mids: Set<String>) {
+        guard running, let choices = pendingChoices else { return }
+        let selected = choices.map(\.mid).filter { mids.contains($0) }
+        guard !selected.isEmpty else { return }
+        pendingChoices = nil
+        selectionDeadline = nil
+        queue = selected
+        index = 0
+        generation += 1
+        resetItemTimers()
+        lastActivity = Date()
+        status = prefix + "正在打开媒体…"
     }
 
     func dismissFailure() { failure = nil }
@@ -169,8 +221,8 @@ final class TelegramBackgroundDownloader {
 
     private func itemFailed(_ reason: String) {
         guard !finished else { return }
-        // 单条保持旧行为：直接失败卡片，文案原样
-        if queue.count <= 1 {
+        // 单条（非相册勾选）保持旧行为：直接失败卡片，文案原样
+        if queue.count <= 1, !fromGroup {
             finish(failure: reason, url: currentURL)
             return
         }
@@ -192,15 +244,15 @@ final class TelegramBackgroundDownloader {
     }
 
     private func finishSummary() {
-        let note = truncated ? "（相册超过 \(Self.maxGroupItems) 个，只下了前 \(Self.maxGroupItems) 个）" : ""
+        let note = truncated ? "（相册超过 \(Self.maxGroupItems) 个，只列出前 \(Self.maxGroupItems) 个）" : ""
         if failed == 0 {
-            let message = queue.count > 1
-                ? "相册 \(succeeded) 个媒体已存到下载\(note)"
+            let message = fromGroup
+                ? "已选 \(succeeded) 个媒体已存到下载\(note)"
                 : "\(lastName) 已存到下载"
             finish(success: message)
         } else {
             // 部分成功也给失败卡片：可打开页面手动补下没下的
-            let message = "相册下载完成：成功 \(succeeded) 个，失败 \(failed) 个\(note)"
+            let message = "下载完成：成功 \(succeeded) 个，失败 \(failed) 个\(note)"
             finish(failure: message, url: currentURL)
         }
     }
@@ -235,6 +287,17 @@ final class TelegramBackgroundDownloader {
                 finishWholeFailure("下载超时（长时间未完成）")
                 return
             }
+            if pendingChoices != nil {
+                // 等用户勾选：不驱动页面自动流程（免得点开媒体），webview
+                // 保持挂载存活；5 分钟无操作自动取消清理，不常驻耗电
+                if let deadline = selectionDeadline, Date() > deadline {
+                    finish(success: nil)
+                    show?("长时间未选择，已取消 Telegram 下载", false)
+                    show = nil
+                    return
+                }
+                continue
+            }
             let mid = currentMid
             let raw = try? await browser.webView.evaluateJavaScript(
                 Self.autoStepScript(mid: mid, generation: generation, groupKnown: groupKnown)) as? String
@@ -253,25 +316,48 @@ final class TelegramBackgroundDownloader {
             if state != "nomedia" { nomediaPolls = 0 }
             switch state {
             case "group":
-                // 页面定位到目标并回报相册组内全部条目（单条只有一个）
+                // 页面定位到目标并回报媒体清单（单条只有一个）：多个先让用户
+                // 勾选再下，单个不打扰、直接下载
                 guard !groupKnown else { break }
-                var mids: [String] = []
-                for part in detail.split(separator: ",") {
-                    let value = part.trimmingCharacters(in: .whitespaces)
-                    if !value.isEmpty, value.allSatisfy(\.isNumber), !mids.contains(value) {
-                        mids.append(value)
+                var choices: [MediaChoice] = []
+                if let list = (try? JSONSerialization.jsonObject(with: Data(detail.utf8))) as? [[String: Any]] {
+                    for entry in list {
+                        guard let midValue = entry["mid"] as? String,
+                              !midValue.isEmpty, midValue.allSatisfy(\.isNumber),
+                              !choices.contains(where: { $0.mid == midValue }) else { continue }
+                        var thumb: Data?
+                        if let encoded = entry["thumb"] as? String, encoded.hasPrefix("data:image/"),
+                           let comma = encoded.firstIndex(of: ",") {
+                            // 页面内已限尺寸；这里再卡一道，异常大的一律丢弃用占位
+                            let base64 = String(encoded[encoded.index(after: comma)...])
+                            if base64.count <= 90_000 { thumb = Data(base64Encoded: base64) }
+                        }
+                        choices.append(MediaChoice(
+                            mid: midValue,
+                            kind: entry["kind"] as? String ?? "image",
+                            thumbnail: thumb,
+                            name: String((entry["name"] as? String ?? "").prefix(80))))
                     }
                 }
-                if mids.isEmpty { mids = [originalMid] }
-                truncated = mids.count > Self.maxGroupItems
-                queue = Array(mids.prefix(Self.maxGroupItems))
+                if choices.isEmpty {
+                    choices = [MediaChoice(mid: originalMid, kind: "image", thumbnail: nil, name: "")]
+                }
+                truncated = choices.count > Self.maxGroupItems
+                choices = Array(choices.prefix(Self.maxGroupItems))
                 groupKnown = true
-                index = 0
-                generation += 1
-                resetItemTimers()
-                status = queue.count > 1
-                    ? "相册共 \(queue.count) 个媒体，逐个下载…\(truncated ? "（只下前 \(Self.maxGroupItems) 个）" : "")"
-                    : "正在打开媒体…"
+                if choices.count > 1 {
+                    fromGroup = true
+                    choicesTruncated = truncated
+                    pendingChoices = choices
+                    selectionDeadline = Date().addingTimeInterval(5 * 60)
+                    status = "这个链接有 \(choices.count) 个媒体，等待选择要下载的…"
+                } else {
+                    queue = choices.map(\.mid)
+                    index = 0
+                    generation += 1
+                    resetItemTimers()
+                    status = "正在打开媒体…"
+                }
             case "login":
                 // 会话恢复前登录表单可能一闪而过：连续 15 秒仍是登录页才判定未登录
                 if loginSince == nil { loginSince = Date() }
@@ -368,6 +454,8 @@ final class TelegramBackgroundDownloader {
         holder = nil
         running = false
         status = nil
+        pendingChoices = nil
+        selectionDeadline = nil
     }
 
     /// 页面内自动流程（每秒调用一次，幂等）：定位气泡 → 回报相册组 →
@@ -487,24 +575,75 @@ final class TelegramBackgroundDownloader {
           }
           S.locatingSince = 0;
           if (!groupKnown) {
-            // 相册组：一个气泡内多个 .grouped-item（A 版 .album-item），
-            // 收集全部条目编号按 DOM 顺序回报，Swift 逐条驱动下载。
-            // 组里不含链接指向的那条时不乱下整组，只下那一条。
+            // 枚举媒体清单回报 Swift：相册组一个气泡内多个 .grouped-item
+            // （A 版 .album-item），单条就是目标本身。每条带类型、文件名
+            // （文件消息）和缩略图——缩略图在页面内画到 canvas 转小尺寸
+            // JPEG data URL 回传（blob/stream 地址离开隐藏 webview 就失效，
+            // 不能直接传地址）；单张限约 60KB、总预算约 400KB，超了或
+            // 画不了（跨源污染等）就留空，Swift 侧用类型占位图标。
+            // 组里不含链接指向的那条时不乱列整组，只列那一条。
             var container = el.closest ? el.closest('.bubble, .Message, .message') : null;
             var scope = container || el;
-            var items = scope.querySelectorAll('.grouped-item, .album-item');
-            var mids = [];
-            for (var j = 0; j < items.length; j++) {
-              var rawId = items[j].getAttribute('data-message-id') || items[j].getAttribute('data-mid');
+            var itemEls = scope.querySelectorAll('.grouped-item, .album-item');
+            var entries = [];
+            var thumbBudget = 400000;
+            function thumbOf(item) {
+              if (thumbBudget <= 0) return '';
+              var img = item.querySelector('img');
+              var vid = item.querySelector('video');
+              var src = (img && (img.currentSrc || img.src)) || (vid && vid.poster) || '';
+              if (src.indexOf('data:') === 0) {
+                if (src.length > 60000 || src.length > thumbBudget) return '';
+                thumbBudget -= src.length;
+                return src;
+              }
+              try {
+                var drawable = null, w = 0, h = 0;
+                if (img && img.naturalWidth > 0) { drawable = img; w = img.naturalWidth; h = img.naturalHeight; }
+                else if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
+                  drawable = vid; w = vid.videoWidth; h = vid.videoHeight;
+                }
+                if (!drawable) return '';
+                var scale = Math.min(1, 160 / Math.max(w, h));
+                var canvas = document.createElement('canvas');
+                canvas.width = Math.max(1, Math.round(w * scale));
+                canvas.height = Math.max(1, Math.round(h * scale));
+                canvas.getContext('2d').drawImage(drawable, 0, 0, canvas.width, canvas.height);
+                var data = canvas.toDataURL('image/jpeg', 0.6);
+                if (data.length > 60000 || data.length > thumbBudget) return '';
+                thumbBudget -= data.length;
+                return data;
+              } catch (e) { return ''; }
+            }
+            function entryOf(item, rawMid) {
+              var kind = 'image';
+              if (item.querySelector('.document, .media-document, .File') ||
+                  (item.matches && item.matches('.document, .media-document, .File'))) kind = 'file';
+              else if (item.querySelector('video, .media-video') ||
+                       (item.matches && item.matches('.media-video'))) kind = 'video';
+              else if (item.querySelector('audio, .media-audio')) kind = 'audio';
+              var name = '';
+              if (kind === 'file') {
+                var nameEl = item.querySelector('.document-name, .file-name, .FileName, .title');
+                name = ((nameEl && nameEl.textContent) || '').trim().slice(0, 80);
+              }
+              return {mid: rawMid, kind: kind, name: name, thumb: thumbOf(item)};
+            }
+            for (var j = 0; j < itemEls.length; j++) {
+              var rawId = itemEls[j].getAttribute('data-message-id') || itemEls[j].getAttribute('data-mid');
               if (!rawId) continue;
               var num = Number(rawId);
               if (!isFinite(num) || num <= 0) continue;
               if (num > 4294967296) num -= 4294967296;
               var rawMid = String(num);
-              if (mids.indexOf(rawMid) < 0) mids.push(rawMid);
+              var seen = false;
+              for (var k = 0; k < entries.length; k++) if (entries[k].mid === rawMid) seen = true;
+              if (!seen) entries.push(entryOf(itemEls[j], rawMid));
             }
-            if (mids.indexOf(mid) < 0) mids = [mid];
-            return out('group', mids.join(','));
+            var containsTarget = false;
+            for (var m = 0; m < entries.length; m++) if (entries[m].mid === mid) containsTarget = true;
+            if (!containsTarget) entries = [entryOf(el, mid)];
+            return out('group', JSON.stringify(entries));
           }
           // 文件消息（IPA 等 document）：气泡里是文件行，点击触发官方下载
           // （bridge 拦截 stream 地址落盘），不进查看器。优先于缩略图，

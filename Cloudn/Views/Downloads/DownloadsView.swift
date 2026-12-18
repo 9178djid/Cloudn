@@ -24,6 +24,8 @@ struct DownloadsView: View {
     @State private var fileFacts = FileFactsCache()
     /// Telegram 后台直下失败后，兜底打开页面手动下的链接
     @State private var telegramManualURL: String?
+    /// 相册媒体勾选界面是否打开（关掉不取消，进度卡片可重开，5 分钟超时才取消）
+    @State private var telegramPickerShown = false
 
     enum Filter: String, CaseIterable, Identifiable {
         case all = "全部", active = "进行中", done = "已完成", failed = "失败"
@@ -198,10 +200,15 @@ struct DownloadsView: View {
         VStack(alignment: .leading, spacing: 8) {
             if app.telegramBackground.running {
                 HStack(spacing: 8) {
-                    Spinner(size: 14)
+                    if app.telegramBackground.pendingChoices == nil { Spinner(size: 14) }
                     Text(app.telegramBackground.status ?? "正在下载 Telegram 媒体…")
                         .font(.subheadline).foregroundStyle(Color.ink).lineLimit(2)
                     Spacer(minLength: 8)
+                    if app.telegramBackground.pendingChoices != nil {
+                        Button("选择媒体") { telegramPickerShown = true }
+                            .font(.subheadline.weight(.semibold))
+                            .buttonStyle(TextLinkButtonStyle())
+                    }
                     Button("取消") { app.telegramBackground.cancel() }
                         .font(.subheadline.weight(.semibold))
                         .buttonStyle(TextLinkButtonStyle())
@@ -324,6 +331,23 @@ struct DownloadsView: View {
             }
             .sheet(item: $debugging) { item in
                 DownloadDebugView(itemId: item.id)
+            }
+            .sheet(isPresented: $telegramPickerShown) {
+                if let choices = app.telegramBackground.pendingChoices {
+                    TelegramMediaPicker(choices: choices,
+                                        truncated: app.telegramBackground.choicesTruncated) { selected in
+                        telegramPickerShown = false
+                        app.telegramBackground.confirmSelection(selected)
+                    } onCancel: {
+                        telegramPickerShown = false
+                        app.telegramBackground.cancel()
+                    }
+                }
+            }
+            .onChange(of: app.telegramBackground.pendingChoices != nil) { _, pending in
+                // 枚举完成自动弹出勾选；用户关掉后进度卡片上有「选择媒体」可重开
+                if pending { telegramPickerShown = true }
+                else { telegramPickerShown = false }
             }
         }
     }
@@ -908,4 +932,107 @@ struct DownloadRow: View {
 private struct TelegramManualTarget: Identifiable {
     let url: String
     var id: String { url }
+}
+
+/// 相册媒体勾选：共 N 个、默认全选，可全选/全不选，确认后只下载勾选的。
+/// 下拉关掉不取消任务（进度卡片可重开）；点「取消」才放弃整单。
+private struct TelegramMediaPicker: View {
+    let choices: [TelegramBackgroundDownloader.MediaChoice]
+    let truncated: Bool
+    let onConfirm: (Set<String>) -> Void
+    let onCancel: () -> Void
+    @State private var selected: Set<String>
+
+    init(choices: [TelegramBackgroundDownloader.MediaChoice], truncated: Bool,
+         onConfirm: @escaping (Set<String>) -> Void, onCancel: @escaping () -> Void) {
+        self.choices = choices
+        self.truncated = truncated
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+        _selected = State(initialValue: Set(choices.map(\.mid)))
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(truncated
+                         ? "这个链接的相册超过 20 个媒体，只列出前 20 个，勾选要下载的"
+                         : "这个链接有 \(choices.count) 个媒体，勾选要下载的")
+                        .font(.subheadline).foregroundStyle(Color.ink2)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
+                        ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
+                            cell(index: index, choice: choice)
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(Color.paper)
+            .navigationTitle("选择媒体")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(selected.count == choices.count ? "全不选" : "全选") {
+                        selected = selected.count == choices.count ? [] : Set(choices.map(\.mid))
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("取消", role: .destructive) { onCancel() }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                Button {
+                    onConfirm(selected)
+                } label: {
+                    Text(selected.isEmpty ? "未选择媒体" : "下载所选 \(selected.count) 个")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(PillButtonStyle(kind: .primary, height: 48))
+                .disabled(selected.isEmpty)
+                .opacity(selected.isEmpty ? 0.5 : 1)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .bottomBarBackdrop()
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func cell(index: Int, choice: TelegramBackgroundDownloader.MediaChoice) -> some View {
+        let on = selected.contains(choice.mid)
+        return Button {
+            if on { selected.remove(choice.mid) } else { selected.insert(choice.mid) }
+        } label: {
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    Group {
+                        if let data = choice.thumbnail, let image = UIImage(data: data) {
+                            Image(uiImage: image).resizable().scaledToFill()
+                        } else {
+                            ZStack {
+                                Color.surface
+                                IconView(choice.kind == "video" ? .video
+                                         : choice.kind == "file" ? .doc
+                                         : choice.kind == "audio" ? .music : .image, size: 28)
+                                    .foregroundStyle(Color.ink3)
+                            }
+                        }
+                    }
+                    .frame(height: 96)
+                    .frame(maxWidth: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .opacity(on ? 1 : 0.45)
+                    SelectMark(on: on, size: 24).padding(6)
+                }
+                Text(choice.name.isEmpty ? "第 \(index + 1) 个 · \(choice.kindLabel)" : choice.name)
+                    .font(.caption).foregroundStyle(Color.ink2)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("第 \(index + 1) 个，\(choice.kindLabel)\(on ? "，已选" : "，未选")")
+    }
 }
