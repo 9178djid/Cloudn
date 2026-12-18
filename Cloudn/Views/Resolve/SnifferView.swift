@@ -491,6 +491,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored var onTelegramFile: (@MainActor (URL, String) async throws -> Void)?
     @ObservationIgnored var onTelegramEvent: (@MainActor (String, Bool) -> Void)?
     @ObservationIgnored private var telegramBlankTask: Task<Void, Never>?
+    /// 程序缓存自愈是否已触发过：只清一次防循环，清完还坏就交回用户手动处理
+    @ObservationIgnored private var telegramCacheHealed = false
     /// 正在经 JS bridge 回传的文件：编号 → 临时文件
     @ObservationIgnored private var telegramTransfers: [String: TelegramTransfer] = [:]
 
@@ -872,8 +874,26 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             for delay in [10, 5] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard let self, !Task.isCancelled, !self.isShutDown, !self.loading else { return }
-                let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').trim().length;var els=b.querySelectorAll('button,input,canvas,img,a').length;return t+els*10;})()"
+                // -2 = 网页版程序缓存损坏页（清缓存清一半的后遗症）：SW 残留与被清的
+                // chunk 对不上，页面自己刷新救不回来，要连 SW 一起清再重载
+                let probe = "(function(){var b=document.body;if(!b)return 0;var t=(b.innerText||'').trim();if(/Telegram didn't load/i.test(t)&&/could not be downloaded/i.test(t))return -2;var els=b.querySelectorAll('button,input,canvas,img,a').length;return t.length+els*10;})()"
                 let score = (try? await self.webView.evaluateJavaScript(probe) as? NSNumber)?.intValue ?? -1
+                if score == -2 {
+                    // 冷启动防循环：一小时内自愈过就不再自动清（多半是网络/代理问题，
+                    // 反复清缓存只会让每次打开都重下程序文件）
+                    let lastHeal = UserDefaults.standard.double(forKey: "cloudn.telegramCacheHealAt")
+                    if self.telegramCacheHealed || Date().timeIntervalSince1970 - lastHeal < 3600 {
+                        self.telegramStatus = "网页版程序缓存仍损坏，请到设置里点一次「清理网页缓存」后重开，或换 A 版"
+                    } else {
+                        self.telegramCacheHealed = true
+                        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "cloudn.telegramCacheHealAt")
+                        self.telegramStatus = "网页版程序缓存损坏，正在清理并重新加载…"
+                        _ = await WebCache.clear()
+                        guard !self.isShutDown else { return }
+                        self.webView.reload()
+                    }
+                    return
+                }
                 if score > 0 {
                     await self.detectTelegramLogin()
                     return

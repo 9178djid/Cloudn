@@ -177,7 +177,7 @@ struct SettingsView: View {
                     } header: {
                         Text("存储")
                     } footer: {
-                        Text("网页缓存是内嵌浏览器（Telegram 网页版等）自动下载的图片/媒体缓存，清掉不影响下载列表里的文件，也不退出登录——Cookie 与站点数据保留。")
+                        Text("网页缓存是内嵌浏览器（Telegram 网页版等）自动下载的图片/媒体缓存，连同网页程序缓存一起清，清掉不影响下载列表里的文件，也不退出登录——Cookie 与站点数据保留；下次打开网页版会重新下载程序文件，稍慢一点。")
                     }
 
                     Section {
@@ -562,16 +562,21 @@ struct PlatformIconStylePicker: View {
 }
 
 
-/// 网页缓存清理：只清 WKWebsiteDataStore 的缓存类数据（磁盘/内存 HTTP 缓存、
-/// 离线应用缓存、Fetch/Cache Storage），不清 Cookie、localStorage、IndexedDB、
-/// SessionStorage 与 Service Worker 注册——Telegram 等站点的登录与设置都在后者里，
-/// 清缓存不能把人登出。下载列表文件不在网页数据里，不受影响。
+/// 网页缓存清理：清 WKWebsiteDataStore 的缓存类数据（磁盘/内存 HTTP 缓存、
+/// 离线应用缓存、Fetch/Cache Storage）连同 Service Worker 注册，不清 Cookie、
+/// localStorage、IndexedDB、SessionStorage——Telegram 等站点的登录与设置都在
+/// 后者里，清缓存不能把人登出。下载列表文件不在网页数据里，不受影响。
+/// Service Worker 必须一起清：v1.4.8 只清缓存不清 SW，SW 残留与被清掉的程序
+/// chunk 对不上，Telegram K 版反复报 "didn't load / could not be downloaded"，
+/// 刷新也救不回来。连 SW 一起清，网页版下次打开完整重新下载程序文件即可。
+/// （按 URL 只清媒体缓存做不到：WKWebsiteDataStore 只能按数据类型清。）
 enum WebCache {
     private static let cacheTypes: Set<String> = [
         WKWebsiteDataTypeDiskCache,
         WKWebsiteDataTypeMemoryCache,
         WKWebsiteDataTypeOfflineWebApplicationCache,
         WKWebsiteDataTypeFetchCache,
+        WKWebsiteDataTypeServiceWorkerRegistrations,
     ]
 
     /// 返回是否确认清完。WKWebsiteDataStore 是 @MainActor 类，必须在主线程调，

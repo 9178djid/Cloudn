@@ -24,8 +24,10 @@ struct AuthExportView: View {
                 Group {
                     Section {
                         SecureField("口令", text: $passphrase)
+                            .textContentType(.newPassword)
                             .submitLabel(.next)
                         SecureField("再输一次", text: $confirm)
+                            .textContentType(.newPassword)
                             .submitLabel(.done)
                             .onSubmit { if canGenerate && file == nil { generate() } }
                     } footer: {
@@ -118,6 +120,7 @@ struct AuthImportView: View {
                 Group {
                     Section {
                         SecureField("备份时设置的口令", text: $passphrase)
+                            .textContentType(.password)
                             .submitLabel(.go)
                             .onSubmit { if !passphrase.isEmpty && !working { Task { await restore() } } }
                     } footer: {
