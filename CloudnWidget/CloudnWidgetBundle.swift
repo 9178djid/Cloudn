@@ -52,7 +52,7 @@ struct DownloadLiveActivity: Widget {
                         Ring(fraction: state.fraction, done: state.active == 0, paused: state.isPaused, failed: state.isFailed,
                              tint: state.islandTint, size: 26)
                             .opacity(stale ? 0.5 : 1)
-                        Text(state.active > 0 ? "\(state.active) 个" : (state.isFailed ? "失败" : (state.isPaused ? "已暂停" : "完成")))
+                        Text(state.active > 0 ? (state.compact ?? "\(state.active) 个") : (state.isFailed ? "失败" : (state.isPaused ? "已暂停" : "完成")))
                             .font(.subheadline.weight(.semibold))
                     }
                     .padding(.leading, 4)
@@ -153,6 +153,9 @@ extension DownloadActivityAttributes.ContentState {
     /// 灵动岛右侧：知道进度显示百分比，否则显示速度，再不然显示任务数
     var compactText: String {
         if active == 0 { return isFailed ? "失败" : (isPaused ? "暂停" : "完成") }
+        // Telegram 直下给了阶段短文案（定位中/3/8/待勾选）：优先显示，
+        // 否则进度未知、速度为 0 时只剩「1 个」，看不出在干什么
+        if let compact, !compact.isEmpty { return compact }
         if fraction >= 0 { return "\(Int(fraction * 100))%" }
         if speed > 0 { return ByteCountFormatter.string(fromByteCount: speed, countStyle: .file) }
         return "\(active) 个"
@@ -216,7 +219,11 @@ private struct LockScreenView: View {
     private var dimmed: Bool { stale && state.active > 0 }
 
     private var headline: String {
-        if state.active > 0 { return "正在下载 \(state.active) 个文件" }
+        if state.active > 0 {
+            // Telegram 直下：标题就是来源，阶段在下面 note 里，别写成普通文件计数
+            if state.title == "Telegram 下载" { return state.title }
+            return "正在下载 \(state.active) 个文件"
+        }
         if state.isFailed { return "下载失败" }
         return state.isPaused ? "下载已暂停" : "下载完成"
     }
@@ -229,7 +236,7 @@ private struct LockScreenView: View {
                     .opacity(dimmed ? 0.5 : 1)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(headline).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                    if !state.title.isEmpty {
+                    if !state.title.isEmpty, state.title != headline {
                         Text(state.title).font(.footnote).lineLimit(1).foregroundStyle(.secondary)
                     }
                     if dimmed {

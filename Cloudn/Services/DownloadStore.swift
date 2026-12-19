@@ -54,8 +54,8 @@ final class DownloadStore {
     func enterBackground() { activity.enterBackground(items) }
 
     /// Telegram 后台直下进度并入同一实时活动（灵动岛/锁屏）
-    func updateTelegramActivity(note: String, fraction: Double) {
-        activity.updateTelegram(note: note, fraction: fraction, items: items)
+    func updateTelegramActivity(note: String, fraction: Double, compact: String) {
+        activity.updateTelegram(note: note, fraction: fraction, compact: compact, items: items)
     }
 
     func endTelegramActivity(finalNote: String?, failed: Bool) {

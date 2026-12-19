@@ -24,5 +24,8 @@ struct DownloadActivityAttributes: ActivityAttributes {
         var remaining: Int64? = nil
         /// 主题色「浅色 RRGGBB,深色 RRGGBB」；nil 表示默认的陶土色。可选，旧版本的状态里没有
         var accent: String? = nil
+        /// 灵动岛紧凑态短文案（Telegram 直下的「定位中」「3/8」「待勾选」等）；
+        /// nil 时按普通下载显示百分比/速度/任务数。可选，旧版本的状态里没有
+        var compact: String? = nil
     }
 }

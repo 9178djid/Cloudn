@@ -19,7 +19,7 @@ final class DownloadActivity {
     private var suppressed = false
     /// 缓存主题色（避免每次刷新活动都做两次 trait color 解析）
     /// Telegram 后台直下状态（与普通下载并入同一活动显示）
-    private var telegram: (note: String, fraction: Double)?
+    private var telegram: (note: String, fraction: Double, compact: String)?
     private var cachedAccentHex: String?
     private var cachedAccentPair: String?
 
@@ -63,7 +63,10 @@ final class DownloadActivity {
         let finished = finishedCount(items)
         // 实时活动更新有频率预算：先做廉价的节流判断，跳过多余的汇总和颜色解析
         let countsChanged = active.count != lastState?.active || finished != lastState?.finished
-        guard countsChanged || Date().timeIntervalSince(lastUpdate) >= 5 else { return }
+        // Telegram 阶段突变（定位中→待勾选→3/8）绕过节流立即上岛，
+        // 免得岛上文案慢半拍；同阶段的进度刷新仍走 5 秒节流防撞预算
+        let stageChanged = telegram != nil && telegram?.compact != lastState?.compact
+        guard countsChanged || stageChanged || Date().timeIntervalSince(lastUpdate) >= 5 else { return }
         let next = merged(state(items, active: active, finished: finished))
         guard next != lastState else { return }
         lastUpdate = Date()
@@ -75,9 +78,9 @@ final class DownloadActivity {
     /// Telegram 后台直下：定位/等待选择/逐条下载状态同步到灵动岛。
     /// 与普通下载同时进行时计数合并，标题/说明优先显示 Telegram 状态
     /// （它没有普通下载那样的文件行，用户更需要知道它卡在哪一步）。
-    func updateTelegram(note: String, fraction: Double, items: [DownloadItem]) {
+    func updateTelegram(note: String, fraction: Double, compact: String, items: [DownloadItem]) {
         if telegram == nil { suppressed = false }
-        telegram = (note, fraction)
+        telegram = (note, fraction, compact)
         update(with: items)
     }
 
@@ -93,6 +96,7 @@ final class DownloadActivity {
             final.title = "Telegram 下载"
             final.note = finalNote
             final.fraction = failed ? -1 : 1
+            final.compact = failed ? "失败" : "完成"
             final.failed = failed ? 1 : nil
             if activity != nil { end(final: final) }
         } else {
@@ -107,6 +111,7 @@ final class DownloadActivity {
         next.active = base.active + 1
         next.title = "Telegram 下载"
         next.note = telegram.note
+        next.compact = telegram.compact
         if base.active == 0 { next.fraction = telegram.fraction }
         return next
     }

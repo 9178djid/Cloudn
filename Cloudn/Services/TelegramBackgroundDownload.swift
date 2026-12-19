@@ -216,7 +216,27 @@ final class TelegramBackgroundDownloader {
         if pendingChoices != nil { note += "，回应用勾选要下载的" }
         let fraction: Double = queue.count > 1
             ? Double(succeeded + failed) / Double(queue.count) : -1
-        downloads.updateTelegramActivity(note: note, fraction: fraction)
+        downloads.updateTelegramActivity(note: note, fraction: fraction, compact: compactStatus)
+    }
+
+    /// 灵动岛紧凑态短文案：岛上宽度只够几个字，显示当前阶段而不是任务数
+    /// （v1.4.16 实测只显示「1 个」，看不出在定位还是下载）。相册下载中
+    /// 优先显示第 X/N 个；完整文案在展开态/锁屏的 note 里。
+    private var compactStatus: String {
+        if pendingChoices != nil { return "待勾选" }
+        let text = status ?? ""
+        if queue.count > 1, text.contains("下载") || text.contains("打开媒体") || text.contains("保存") {
+            return "\(index + 1)/\(queue.count)"
+        }
+        if text.contains("定位") { return "定位中" }
+        if text.contains("确认登录") { return "登录中" }
+        if text.contains("打开 Telegram") { return "打开中" }
+        if text.contains("打开媒体") { return "打开中" }
+        if text.contains("重试") { return "重试中" }
+        if text.contains("保存") { return "保存中" }
+        if text.contains("下载") { return "下载中" }
+        if text.contains("确认消息") { return "确认中" }
+        return "TG 下载"
     }
 
     func cancel() {
@@ -351,7 +371,8 @@ final class TelegramBackgroundDownloader {
                 if var choices = pendingChoices,
                    choices.contains(where: { $0.thumbnail == nil }), thumbPolls < 90 {
                     thumbPolls += 1
-                    let missing = choices.filter { $0.thumbnail == nil }.map(\.mid)
+                    let missing = choices.filter { $0.thumbnail == nil }
+                        .map { (mid: $0.mid, kind: $0.kind) }
                     if let raw = try? await browser.webView.evaluateJavaScript(
                         Self.thumbScript(mids: missing)) as? String,
                        let data = raw.data(using: .utf8),
@@ -538,29 +559,54 @@ final class TelegramBackgroundDownloader {
         selectionDeadline = nil
     }
 
-    /// 补抓缩略图（等待勾选期间每秒调用，幂等）：枚举时封面多半还没挂载/
-    /// 加载完，这里触发懒加载（滚进视口、loading=eager、补 data-src），
-    /// 已加载的直接画 canvas；img 有地址但没加载完的在页面内 fetch 成
-    /// blob 再画（只 fetch 图片地址，不碰视频源，免得把整个视频拉下来；
-    /// blob 超过 4MB 放弃）。结果缓存在页面里，抓到的以
-    /// {mid: dataURL} 回报 Swift 刷新勾选界面；抓不到就留占位。
-    private static func thumbScript(mids: [String]) -> String {
-        let list = mids.map { $0.filter(\.isNumber) }.filter { !$0.isEmpty }
-            .map { "'\($0)'" }.joined(separator: ",")
+    /// 补抓缩略图（等待勾选期间每秒调用，幂等）。v1.4.16 实测 8 个视频
+    /// 只抓到第 1 个封面：WebK 相册气泡里未加载的条目封面是
+    /// canvas.canvas-thumbnail（stripped thumbnail 画在画布上、没有 img），
+    /// 真 img 要懒加载队列轮到才挂——隐藏 webview 被 1×1 外层裁剪，
+    /// IntersectionObserver 多半只认左上角第一个条目可见，其余永远不挂
+    /// img，旧补抓只查 img/video 就全空。所以抓取顺序改为：
+    /// canvas 封面 → 已加载 img → video 帧 → 背景图/img 地址 fetch；
+    /// 还抓不到的图片/视频条目，逐个短暂点开查看器取封面再关
+    /// （不点下载、暂停视频防流媒体），每条只试一次、整体有界。
+    /// 结果缓存在页面里以 {mid: dataURL} 回报，抓不到留占位不阻塞勾选。
+    private static func thumbScript(mids: [(mid: String, kind: String)]) -> String {
+        let list = mids.compactMap { entry -> String? in
+            let mid = entry.mid.filter(\.isNumber)
+            guard !mid.isEmpty else { return nil }
+            let kind = ["image", "video", "file", "audio"].contains(entry.kind) ? entry.kind : "image"
+            return "['\(mid)','\(kind)']"
+        }.joined(separator: ",")
         return #"""
         (function(){
-          var mids = [\#(list)];
-          var C = window.__cloudnThumbs || (window.__cloudnThumbs = {done: {}, busy: {}, scrolled: {}});
+          var entries = [\#(list)];
+          var C = window.__cloudnThumbs || (window.__cloudnThumbs = {done: {}, busy: {}, scrolled: {}, rounds: 0, viewerTried: {}, viewer: null});
+          C.rounds++;
           function draw(drawable, w, h) {
             try {
               if (!w || !h) return '';
-              var scale = Math.min(1, 160 / Math.max(w, h));
-              var canvas = document.createElement('canvas');
-              canvas.width = Math.max(1, Math.round(w * scale));
-              canvas.height = Math.max(1, Math.round(h * scale));
-              canvas.getContext('2d').drawImage(drawable, 0, 0, canvas.width, canvas.height);
-              var data = canvas.toDataURL('image/jpeg', 0.6);
-              return data.length <= 60000 ? data : '';
+              var sizes = [160, 120, 96];
+              for (var s = 0; s < sizes.length; s++) {
+                var scale = Math.min(1, sizes[s] / Math.max(w, h));
+                var canvas = document.createElement('canvas');
+                canvas.width = Math.max(1, Math.round(w * scale));
+                canvas.height = Math.max(1, Math.round(h * scale));
+                var ctx = canvas.getContext('2d');
+                ctx.drawImage(drawable, 0, 0, canvas.width, canvas.height);
+                // 空白/纯色画布（占位或进度环）不是封面：采样像素，
+                // 全透明或全同一颜色就放弃，交给 fetch/查看器兜底
+                var px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                var seen = {}, distinct = 0, opaque = 0;
+                for (var pi = 0; pi < px.length; pi += 64) {
+                  if (px[pi + 3] < 10) continue;
+                  opaque++;
+                  var key = (px[pi] >> 4) + ',' + (px[pi + 1] >> 4) + ',' + (px[pi + 2] >> 4);
+                  if (!seen[key]) { seen[key] = true; distinct++; }
+                }
+                if (!opaque || distinct < 2) return '';
+                var data = canvas.toDataURL('image/jpeg', 0.6);
+                if (data.length <= 60000) return data;
+              }
+              return '';
             } catch (e) { return ''; }
           }
           function itemOf(mid) {
@@ -570,36 +616,11 @@ final class TelegramBackgroundDownloader {
               '.grouped-item[data-message-id="' + mid + '"], .album-item[data-message-id="' + mid + '"], ' +
               '[data-mid="' + mid + '"], [data-mid="' + localMid + '"], [data-message-id="' + mid + '"]');
           }
-          var out = {};
-          mids.forEach(function(mid){
-            if (C.done[mid]) { out[mid] = C.done[mid]; return; }
-            var item = itemOf(mid);
-            if (!item) return;
-            if (!C.scrolled[mid]) {
-              C.scrolled[mid] = true;
-              try { item.scrollIntoView({block: 'center'}); } catch (e) {}
-            }
-            var img = null;
-            var imgs = item.querySelectorAll('img');
-            for (var i = 0; i < imgs.length; i++) {
-              try { imgs[i].loading = 'eager'; } catch (e) {}
-              var lazy = imgs[i].getAttribute && imgs[i].getAttribute('data-src');
-              if (lazy && !imgs[i].src) imgs[i].src = lazy;
-              if (!img || (imgs[i].naturalWidth || 0) > (img.naturalWidth || 0)) img = imgs[i];
-            }
-            if (img && img.naturalWidth > 0) {
-              var data = draw(img, img.naturalWidth, img.naturalHeight);
-              if (data) { C.done[mid] = data; out[mid] = data; }
-              return;
-            }
-            var vid = item.querySelector('video');
-            if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
-              var vdata = draw(vid, vid.videoWidth, vid.videoHeight);
-              if (vdata) { C.done[mid] = vdata; out[mid] = vdata; }
-              return;
-            }
-            var src = (img && (img.currentSrc || img.src)) || (vid && vid.poster) || '';
+          function fetchThumb(mid, src) {
             if (!src || src.indexOf('data:') === 0 || C.busy[mid]) return;
+            var busyCount = 0;
+            for (var bk in C.busy) if (C.busy[bk]) busyCount++;
+            if (busyCount >= 2) return;
             C.busy[mid] = true;
             fetch(src).then(function(r){ return r.blob(); }).then(function(blob){
               if (!blob || blob.size > 4000000 || (blob.type && blob.type.indexOf('image') !== 0)) return null;
@@ -617,7 +638,141 @@ final class TelegramBackgroundDownloader {
               if (data) C.done[mid] = data;
               if (bmp.close) bmp.close();
             }).catch(function(){}).then(function(){ C.busy[mid] = false; });
+          }
+          // 从一个容器里取封面：canvas 封面优先（不依赖懒加载），其次已加载
+          // img、video 帧；都没有时把背景图/img 地址交给 fetch 异步补
+          function capture(mid, root) {
+            if (!root) return '';
+            var canvases = root.querySelectorAll('canvas.canvas-thumbnail, canvas');
+            var bestCanvas = null;
+            for (var ci = 0; ci < canvases.length; ci++) {
+              var c = canvases[ci];
+              if (c.width < 10 || c.height < 10) continue;
+              if (!bestCanvas || c.width * c.height > bestCanvas.width * bestCanvas.height) bestCanvas = c;
+            }
+            if (bestCanvas) {
+              var cdata = draw(bestCanvas, bestCanvas.width, bestCanvas.height);
+              if (cdata) return cdata;
+            }
+            var img = null;
+            var imgs = root.querySelectorAll('img');
+            for (var i = 0; i < imgs.length; i++) {
+              try { imgs[i].loading = 'eager'; } catch (e) {}
+              var lazy = imgs[i].getAttribute && imgs[i].getAttribute('data-src');
+              if (lazy && !imgs[i].src) imgs[i].src = lazy;
+              if (!img || (imgs[i].naturalWidth || 0) > (img.naturalWidth || 0)) img = imgs[i];
+            }
+            if (img && img.naturalWidth > 0) {
+              var idata = draw(img, img.naturalWidth, img.naturalHeight);
+              if (idata) return idata;
+            }
+            var vid = root.querySelector('video');
+            if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
+              var vdata = draw(vid, vid.videoWidth, vid.videoHeight);
+              if (vdata) return vdata;
+            }
+            var src = (img && (img.currentSrc || img.src)) || (vid && vid.poster) || '';
+            if (!src && root.querySelectorAll) {
+              var styled = root.querySelectorAll('[style*="background"]');
+              for (var si = 0; si < styled.length && !src; si++) {
+                var bg = '';
+                try { bg = getComputedStyle(styled[si]).backgroundImage || ''; } catch (e) {}
+                var m = /url\(["']?([^"')]+)["']?\)/.exec(bg);
+                if (m && m[1].indexOf('data:') !== 0) src = m[1];
+              }
+            }
+            if (src) fetchThumb(mid, src);
+            return '';
+          }
+          function closeViewer(viewer) {
+            var btn = viewer.querySelector('.media-viewer-close, .btn-icon-close, [class*="media-viewer-close"]');
+            if (btn) btn.click();
+            else {
+              try {
+                document.dispatchEvent(new KeyboardEvent('keydown',
+                  {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true}));
+              } catch (e) {}
+            }
+          }
+          var out = {};
+          var stillMissing = [];
+          entries.forEach(function(entry){
+            var mid = entry[0];
+            if (C.done[mid]) { out[mid] = C.done[mid]; return; }
+            var item = itemOf(mid);
+            if (item) {
+              if (!C.scrolled[mid]) {
+                C.scrolled[mid] = true;
+                try { item.scrollIntoView({block: 'center'}); } catch (e) {}
+              }
+              var data = capture(mid, item);
+              if (data) { C.done[mid] = data; out[mid] = data; return; }
+            }
+            stillMissing.push(entry);
           });
+          // 查看器兜底：气泡里实在没有封面（canvas 也没有、fetch 也失败）
+          // 的图片/视频，逐个点开查看器取当前封面再关。等几轮让 canvas/
+          // fetch 先试，免得无谓点开；每条只试一次、单条最多等约 6 秒，
+          // 一次只开一个。只取封面不点下载，视频立刻暂停防流媒体拉流。
+          // 用户确认勾选后 Swift 不再调用本脚本，查看器由下载流程关掉。
+          var viewer = document.querySelector('.media-viewer-whole, #MediaViewer');
+          if (C.viewer) {
+            var vmid = C.viewer.mid;
+            if (viewer) {
+              var vids = viewer.querySelectorAll('video');
+              for (var vi = 0; vi < vids.length; vi++) { try { vids[vi].pause(); } catch (e) {} }
+              if (!C.done[vmid]) {
+                var aspecters = viewer.querySelectorAll('.media-viewer-movers .media-viewer-aspecter');
+                var scope = viewer;
+                if (aspecters.length === 1) scope = aspecters[0];
+                else if (aspecters.length > 1) {
+                  var vr = viewer.getBoundingClientRect();
+                  var bestDist = Infinity;
+                  for (var ai = 0; ai < aspecters.length; ai++) {
+                    var ar = aspecters[ai].getBoundingClientRect();
+                    if (!ar.width || !ar.height) continue;
+                    var dx = ar.left + ar.width / 2 - (vr.left + vr.width / 2);
+                    var dy = ar.top + ar.height / 2 - (vr.top + vr.height / 2);
+                    var dist = dx * dx + dy * dy;
+                    if (dist < bestDist) { bestDist = dist; scope = aspecters[ai]; }
+                  }
+                }
+                var vdata2 = capture(vmid, scope);
+                if (vdata2) { C.done[vmid] = vdata2; out[vmid] = vdata2; }
+              }
+              if (C.done[vmid] || Date.now() - C.viewer.since > 6000) {
+                closeViewer(viewer);
+                C.viewer = null;
+              }
+            } else if (Date.now() - C.viewer.since > 6000) {
+              C.viewer = null;
+            }
+          } else if (!viewer && C.rounds >= 4) {
+            for (var mi = 0; mi < stillMissing.length; mi++) {
+              var ment = stillMissing[mi];
+              if (ment[1] !== 'image' && ment[1] !== 'video') continue;
+              if (C.viewerTried[ment[0]] || C.busy[ment[0]]) continue;
+              var mitem = itemOf(ment[0]);
+              if (!mitem) continue;
+              var target = null;
+              var selectors = ['.media-photo', '.media-video', 'video', 'img.thumbnail', 'canvas.canvas-thumbnail', '.MessageMedia'];
+              for (var ti = 0; ti < selectors.length; ti++) {
+                if (mitem.matches && mitem.matches(selectors[ti])) { target = mitem; break; }
+                target = mitem.querySelector(selectors[ti]);
+                if (target) break;
+              }
+              if (!target) target = mitem;
+              C.viewerTried[ment[0]] = true;
+              C.viewer = {mid: ment[0], since: Date.now()};
+              try { target.scrollIntoView({block: 'center'}); } catch (e) {}
+              ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function(type){
+                try {
+                  target.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}));
+                } catch (e) {}
+              });
+              break;
+            }
+          }
           return JSON.stringify(out);
         })()
         """#
@@ -813,18 +968,32 @@ final class TelegramBackgroundDownloader {
               }
               try {
                 var drawable = null, w = 0, h = 0;
+                // 未懒加载的条目封面在 canvas.canvas-thumbnail 上（没有 img）：
+                // 枚举时先取它，勾选界面一弹就有封面，不用等补抓
+                var canvases = item.querySelectorAll('canvas.canvas-thumbnail, canvas');
+                for (var ci2 = 0; ci2 < canvases.length; ci2++) {
+                  if (canvases[ci2].width >= 10 && canvases[ci2].height >= 10 &&
+                      (!drawable || canvases[ci2].width * canvases[ci2].height > w * h)) {
+                    drawable = canvases[ci2]; w = canvases[ci2].width; h = canvases[ci2].height;
+                  }
+                }
                 if (img && img.naturalWidth > 0) { drawable = img; w = img.naturalWidth; h = img.naturalHeight; }
                 else if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
                   drawable = vid; w = vid.videoWidth; h = vid.videoHeight;
                 }
                 if (!drawable) return '';
-                var scale = Math.min(1, 160 / Math.max(w, h));
-                var canvas = document.createElement('canvas');
-                canvas.width = Math.max(1, Math.round(w * scale));
-                canvas.height = Math.max(1, Math.round(h * scale));
-                canvas.getContext('2d').drawImage(drawable, 0, 0, canvas.width, canvas.height);
-                var data = canvas.toDataURL('image/jpeg', 0.6);
-                if (data.length > 60000 || data.length > thumbBudget) return '';
+                var data = '';
+                var sizes = [160, 120, 96];
+                for (var sz = 0; sz < sizes.length && !data; sz++) {
+                  var scale = Math.min(1, sizes[sz] / Math.max(w, h));
+                  var canvas = document.createElement('canvas');
+                  canvas.width = Math.max(1, Math.round(w * scale));
+                  canvas.height = Math.max(1, Math.round(h * scale));
+                  canvas.getContext('2d').drawImage(drawable, 0, 0, canvas.width, canvas.height);
+                  var attempt = canvas.toDataURL('image/jpeg', 0.6);
+                  if (attempt.length <= 60000) data = attempt;
+                }
+                if (!data || data.length > thumbBudget) return '';
                 thumbBudget -= data.length;
                 return data;
               } catch (e) { return ''; }
