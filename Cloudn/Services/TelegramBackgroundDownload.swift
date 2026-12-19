@@ -1,4 +1,5 @@
 // Cloudn · SPDX-License-Identifier: AGPL-3.0-or-later
+import AVFoundation
 import Foundation
 import Observation
 import UIKit
@@ -27,6 +28,9 @@ final class TelegramBackgroundDownloader {
         let kind: String
         /// 气泡缩略图（页面内转的小尺寸 JPEG）；拿不到时为 nil，界面用类型占位
         var thumbnail: Data?
+        var thumbnailSharp = false
+        /// 缩略图是否清晰版（真封面）；false 表示只是 canvas 模糊占位，
+        /// 等待勾选期间继续补抓真图替换（v1.4.17 实测模糊图认不出视频）
         /// 文件消息的文件名（有则显示）
         let name: String
         var id: String { mid }
@@ -84,6 +88,14 @@ final class TelegramBackgroundDownloader {
     @ObservationIgnored private var thumbPolls = 0
     /// 灵动岛同步用（DownloadStore 持有实时活动）；结束即清
     @ObservationIgnored private weak var downloads: DownloadStore?
+    /// 后台保活：无声音频循环 + 后台任务（只在直下进行期间，结束即释放）。
+    /// App 切后台后进程会被系统挂起，隐藏 webview 的定位/下载全停、
+    /// 灵动岛停在「定位中」（v1.4.17 实测）。beginBackgroundTask 只给
+    /// 几十秒到几分钟，不够定位+逐条下载；无声音频（Info.plist 已声明
+    /// audio 后台模式）是侧载应用保活的常见做法。mixWithOthers 不抢
+    /// 用户正在听的音频，文件本身是静音采样听不到声音。
+    @ObservationIgnored private var keepAlivePlayer: AVAudioPlayer?
+    @ObservationIgnored private var keepAliveTask: UIBackgroundTaskIdentifier = .invalid
 
     // 每条媒体单独计的阶段计时，换条目时重置
     @ObservationIgnored private var chatReadyAt: Date?
@@ -122,6 +134,7 @@ final class TelegramBackgroundDownloader {
         self.show = show
         finished = false
         running = true
+        startKeepAlive()
         status = "正在打开 Telegram 网页版（后台）…"
         queue = []
         index = 0
@@ -144,14 +157,17 @@ final class TelegramBackgroundDownloader {
         originalMid = browser.telegramMessageID ?? ""
         // 隐藏挂载（同 HeadlessSession 的做法）：必须挂到窗口上 requestAnimationFrame
         // 才触发、WebK 才能正常渲染与虚拟列表定位；尺寸给真实窗口大小（0 尺寸会让
-        // 布局/虚拟列表不工作），外层 1×1 裁剪 + 近乎透明，用户看不见也点不到
+        // 布局/虚拟列表不工作），近乎透明 + 禁交互，用户看不见也点不到。
+        // 外层不能再 1×1 裁剪：IntersectionObserver 会把裁剪外的相册条目
+        // 判为不可见，封面懒加载永远不挂真 img，只剩 canvas 模糊图
+        // （v1.4.17 实测封面糊得认不出）。全屏挂载后滚到气泡处，
+        // 条目进入视口，WebK 才会把清晰封面加载出来。
         if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
             .flatMap({ $0.windows }).first(where: { $0.isKeyWindow }) {
             browser.webView.frame = window.bounds
             browser.webView.alpha = 0.01
             browser.webView.isUserInteractionEnabled = false
-            let holder = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-            holder.clipsToBounds = true
+            let holder = UIView(frame: window.bounds)
             holder.isUserInteractionEnabled = false
             holder.addSubview(browser.webView)
             window.addSubview(holder)
@@ -238,6 +254,70 @@ final class TelegramBackgroundDownloader {
         if text.contains("确认消息") { return "确认中" }
         return "TG 下载"
     }
+
+    // MARK: 后台保活
+
+    private func startKeepAlive() {
+        beginKeepAliveTask()
+        guard keepAlivePlayer == nil else { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            // mixWithOthers：不打断用户正在听的音乐/播客；静音文件本身无声
+            try session.setCategory(.playback, options: [.mixWithOthers])
+            try session.setActive(true)
+            let player = try AVAudioPlayer(data: Self.silentWAV)
+            player.numberOfLoops = -1
+            player.prepareToPlay()
+            player.play()
+            keepAlivePlayer = player
+        } catch {
+            // 音频保活起不来时退回只有 beginBackgroundTask 的有限后台时间，
+            // 不因此让整个下载失败；切后台可能中途停住，切回来会继续
+        }
+    }
+
+    private func beginKeepAliveTask() {
+        guard keepAliveTask == .invalid else { return }
+        keepAliveTask = UIApplication.shared.beginBackgroundTask(withName: "telegram-download") { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.keepAliveTask != .invalid else { return }
+                UIApplication.shared.endBackgroundTask(self.keepAliveTask)
+                self.keepAliveTask = .invalid
+            }
+        }
+    }
+
+    private func stopKeepAlive() {
+        keepAlivePlayer?.stop()
+        keepAlivePlayer = nil
+        if keepAliveTask != .invalid {
+            UIApplication.shared.endBackgroundTask(keepAliveTask)
+            keepAliveTask = .invalid
+        }
+        // 不 setActive(false)：用户可能正在应用内预览视频/音频，
+        // 停掉无声循环后进程已可被挂起，不必再动共享音频会话
+    }
+
+    /// 1 秒近静音 WAV（8kHz 单声道 16bit），代码生成不带资源文件
+    private static let silentWAV: Data = {
+        let sampleRate = 8000
+        let samples = sampleRate
+        var data = Data()
+        func append(_ string: String) { data.append(Data(string.utf8)) }
+        func append32(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        func append16(_ value: UInt16) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        append("RIFF"); append32(UInt32(36 + samples * 2)); append("WAVE")
+        append("fmt "); append32(16); append16(1); append16(1)
+        append32(UInt32(sampleRate)); append32(UInt32(sampleRate * 2)); append16(2); append16(16)
+        append("data"); append32(UInt32(samples * 2))
+        // 极低幅值 20Hz 正弦（约 -80dB，人耳听不到）：纯零采样可能被
+        // 系统判为无实际音频输出而收回后台音频权限，留一点真实信号
+        for i in 0..<samples {
+            let value = Int16(3.0 * sin(2.0 * Double.pi * 20.0 * Double(i) / Double(sampleRate)))
+            append16(UInt16(bitPattern: value))
+        }
+        return data
+    }()
 
     func cancel() {
         guard running else { return }
@@ -347,6 +427,12 @@ final class TelegramBackgroundDownloader {
         while !finished, !Task.isCancelled {
             try? await Task.sleep(for: .seconds(1))
             guard !finished, let browser = self.browser else { return }
+            // 保活看门狗：音频被来电/其他应用打断后恢复播放，后台任务
+            // 过期被系统收回后重新申请。等待勾选期间也保活（到 5 分钟
+            // 超时取消为止），免得用户切出去灵动岛停在「待勾选」、
+            // 超时清理也跑不了
+            if let player = keepAlivePlayer, !player.isPlaying { player.play() }
+            beginKeepAliveTask()
             // 绝对上限按条目数放宽（每条 20 分钟、最多 2 小时）：大文件/多媒体
             // 分段下载也够了，超时明确失败不无限等
             let limit = min(Double(max(queue.count, 1)) * 20 * 60, 120 * 60)
@@ -369,22 +455,27 @@ final class TelegramBackgroundDownloader {
                 // 这里每秒补抓缺图的条目、抓到就刷新 pendingChoices，
                 // 最多补 90 轮，抓满即停，不阻塞勾选。
                 if var choices = pendingChoices,
-                   choices.contains(where: { $0.thumbnail == nil }), thumbPolls < 90 {
+                   choices.contains(where: { !$0.thumbnailSharp }), thumbPolls < 90 {
                     thumbPolls += 1
-                    let missing = choices.filter { $0.thumbnail == nil }
+                    let missing = choices.filter { !$0.thumbnailSharp }
                         .map { (mid: $0.mid, kind: $0.kind) }
                     if let raw = try? await browser.webView.evaluateJavaScript(
                         Self.thumbScript(mids: missing)) as? String,
                        let data = raw.data(using: .utf8),
-                       let found = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+                       let found = try? JSONSerialization.jsonObject(with: data) as? [String: [String: Any]] {
                         var changed = false
-                        for i in choices.indices where choices[i].thumbnail == nil {
-                            guard let encoded = found[choices[i].mid],
+                        for i in choices.indices where !choices[i].thumbnailSharp {
+                            guard let entry = found[choices[i].mid],
+                                  let encoded = entry["d"] as? String,
                                   encoded.hasPrefix("data:image/"),
                                   let comma = encoded.firstIndex(of: ",") else { continue }
+                            let sharp = (entry["s"] as? NSNumber)?.boolValue ?? false
+                            // 模糊占位已有时只接受清晰版替换，不反复刷同一张糊图
+                            guard sharp || choices[i].thumbnail == nil else { continue }
                             let base64 = String(encoded[encoded.index(after: comma)...])
                             if base64.count <= 90_000, let thumb = Data(base64Encoded: base64) {
                                 choices[i].thumbnail = thumb
+                                choices[i].thumbnailSharp = sharp
                                 changed = true
                             }
                         }
@@ -432,6 +523,7 @@ final class TelegramBackgroundDownloader {
                             mid: midValue,
                             kind: entry["kind"] as? String ?? "image",
                             thumbnail: thumb,
+                            thumbnailSharp: (entry["thumbSharp"] as? NSNumber)?.boolValue ?? false,
                             name: String((entry["name"] as? String ?? "").prefix(80))))
                     }
                 }
@@ -547,6 +639,7 @@ final class TelegramBackgroundDownloader {
     }
 
     private func teardown() {
+        stopKeepAlive()
         pollTask?.cancel()
         pollTask = nil
         browser?.shutdown()
@@ -584,7 +677,7 @@ final class TelegramBackgroundDownloader {
           function draw(drawable, w, h) {
             try {
               if (!w || !h) return '';
-              var sizes = [160, 120, 96];
+              var sizes = [240, 192, 160, 120];
               for (var s = 0; s < sizes.length; s++) {
                 var scale = Math.min(1, sizes[s] / Math.max(w, h));
                 var canvas = document.createElement('canvas');
@@ -603,7 +696,7 @@ final class TelegramBackgroundDownloader {
                   if (!seen[key]) { seen[key] = true; distinct++; }
                 }
                 if (!opaque || distinct < 2) return '';
-                var data = canvas.toDataURL('image/jpeg', 0.6);
+                var data = canvas.toDataURL('image/jpeg', 0.75);
                 if (data.length <= 60000) return data;
               }
               return '';
@@ -634,26 +727,20 @@ final class TelegramBackgroundDownloader {
               });
             }).then(function(bmp){
               if (!bmp) return;
-              var data = draw(bmp, bmp.width || bmp.naturalWidth, bmp.height || bmp.naturalHeight);
-              if (data) C.done[mid] = data;
+              var bw = bmp.width || bmp.naturalWidth || 0;
+              var data = draw(bmp, bw, bmp.height || bmp.naturalHeight);
+              if (data) C.done[mid] = {d: data, s: bw >= 120};
               if (bmp.close) bmp.close();
             }).catch(function(){}).then(function(){ C.busy[mid] = false; });
           }
-          // 从一个容器里取封面：canvas 封面优先（不依赖懒加载），其次已加载
-          // img、video 帧；都没有时把背景图/img 地址交给 fetch 异步补
+          // 从一个容器里取封面，返回 {d, s}：s=true 是清晰真封面
+          // （已加载 img / video 帧 / 大 canvas），s=false 只是 canvas
+          // stripped 模糊占位。v1.4.17 先抓 canvas 糊图就收工，勾选时
+          // 认不出哪个视频；现在清晰源优先，糊图只作临时占位，
+          // Swift 侧会继续补抓直到清晰版替换。都没有时把 img/背景图
+          // 地址交给 fetch 异步补（fetch 回来按源宽判清晰）。
           function capture(mid, root) {
-            if (!root) return '';
-            var canvases = root.querySelectorAll('canvas.canvas-thumbnail, canvas');
-            var bestCanvas = null;
-            for (var ci = 0; ci < canvases.length; ci++) {
-              var c = canvases[ci];
-              if (c.width < 10 || c.height < 10) continue;
-              if (!bestCanvas || c.width * c.height > bestCanvas.width * bestCanvas.height) bestCanvas = c;
-            }
-            if (bestCanvas) {
-              var cdata = draw(bestCanvas, bestCanvas.width, bestCanvas.height);
-              if (cdata) return cdata;
-            }
+            if (!root) return null;
             var img = null;
             var imgs = root.querySelectorAll('img');
             for (var i = 0; i < imgs.length; i++) {
@@ -662,14 +749,14 @@ final class TelegramBackgroundDownloader {
               if (lazy && !imgs[i].src) imgs[i].src = lazy;
               if (!img || (imgs[i].naturalWidth || 0) > (img.naturalWidth || 0)) img = imgs[i];
             }
-            if (img && img.naturalWidth > 0) {
+            if (img && img.naturalWidth >= 80) {
               var idata = draw(img, img.naturalWidth, img.naturalHeight);
-              if (idata) return idata;
+              if (idata) return {d: idata, s: img.naturalWidth >= 120};
             }
             var vid = root.querySelector('video');
             if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
               var vdata = draw(vid, vid.videoWidth, vid.videoHeight);
-              if (vdata) return vdata;
+              if (vdata) return {d: vdata, s: vid.videoWidth >= 120};
             }
             var src = (img && (img.currentSrc || img.src)) || (vid && vid.poster) || '';
             if (!src && root.querySelectorAll) {
@@ -682,7 +769,23 @@ final class TelegramBackgroundDownloader {
               }
             }
             if (src) fetchThumb(mid, src);
-            return '';
+            // 清晰源还没挂上：canvas 糊图先占位（不标记完成，继续补抓）
+            var canvases = root.querySelectorAll('canvas.canvas-thumbnail, canvas');
+            var bestCanvas = null;
+            for (var ci = 0; ci < canvases.length; ci++) {
+              var c = canvases[ci];
+              if (c.width < 10 || c.height < 10) continue;
+              if (!bestCanvas || c.width * c.height > bestCanvas.width * bestCanvas.height) bestCanvas = c;
+            }
+            if (bestCanvas) {
+              var cdata = draw(bestCanvas, bestCanvas.width, bestCanvas.height);
+              if (cdata) return {d: cdata, s: bestCanvas.width >= 120};
+            }
+            if (img && img.naturalWidth > 0) {
+              var sdata = draw(img, img.naturalWidth, img.naturalHeight);
+              if (sdata) return {d: sdata, s: false};
+            }
+            return null;
           }
           function closeViewer(viewer) {
             var btn = viewer.querySelector('.media-viewer-close, .btn-icon-close, [class*="media-viewer-close"]');
@@ -698,15 +801,20 @@ final class TelegramBackgroundDownloader {
           var stillMissing = [];
           entries.forEach(function(entry){
             var mid = entry[0];
-            if (C.done[mid]) { out[mid] = C.done[mid]; return; }
+            if (C.done[mid] && C.done[mid].s) { out[mid] = C.done[mid]; return; }
             var item = itemOf(mid);
             if (item) {
-              if (!C.scrolled[mid]) {
-                C.scrolled[mid] = true;
-                try { item.scrollIntoView({block: 'center'}); } catch (e) {}
+              // 每轮都滚到条目处：全屏挂载后条目进视口，IntersectionObserver
+              // 才会触发 WebK 把清晰封面 img 懒加载挂上（1x1 裁剪时永远不挂）
+              try { item.scrollIntoView({block: 'center'}); } catch (e) {}
+              var got = capture(mid, item);
+              if (got) {
+                if (got.s || !C.done[mid]) C.done[mid] = got;
+                out[mid] = C.done[mid];
+                if (got.s) return;
+              } else if (C.done[mid]) {
+                out[mid] = C.done[mid];
               }
-              var data = capture(mid, item);
-              if (data) { C.done[mid] = data; out[mid] = data; return; }
             }
             stillMissing.push(entry);
           });
@@ -721,7 +829,7 @@ final class TelegramBackgroundDownloader {
             if (viewer) {
               var vids = viewer.querySelectorAll('video');
               for (var vi = 0; vi < vids.length; vi++) { try { vids[vi].pause(); } catch (e) {} }
-              if (!C.done[vmid]) {
+              if (!C.done[vmid] || !C.done[vmid].s) {
                 var aspecters = viewer.querySelectorAll('.media-viewer-movers .media-viewer-aspecter');
                 var scope = viewer;
                 if (aspecters.length === 1) scope = aspecters[0];
@@ -738,16 +846,16 @@ final class TelegramBackgroundDownloader {
                   }
                 }
                 var vdata2 = capture(vmid, scope);
-                if (vdata2) { C.done[vmid] = vdata2; out[vmid] = vdata2; }
+                if (vdata2 && (vdata2.s || !C.done[vmid])) { C.done[vmid] = vdata2; out[vmid] = vdata2; }
               }
-              if (C.done[vmid] || Date.now() - C.viewer.since > 6000) {
+              if ((C.done[vmid] && C.done[vmid].s) || Date.now() - C.viewer.since > 6000) {
                 closeViewer(viewer);
                 C.viewer = null;
               }
             } else if (Date.now() - C.viewer.since > 6000) {
               C.viewer = null;
             }
-          } else if (!viewer && C.rounds >= 4) {
+          } else if (!viewer && C.rounds >= 2) {
             for (var mi = 0; mi < stillMissing.length; mi++) {
               var ment = stillMissing[mi];
               if (ment[1] !== 'image' && ment[1] !== 'video') continue;
@@ -953,7 +1061,7 @@ final class TelegramBackgroundDownloader {
             var entries = [];
             var thumbBudget = 400000;
             function thumbOf(item) {
-              if (thumbBudget <= 0) return '';
+              if (thumbBudget <= 0) return {d: '', s: false};
               var img = null;
               var imgs = item.querySelectorAll('img');
               for (var ii = 0; ii < imgs.length; ii++) {
@@ -962,9 +1070,10 @@ final class TelegramBackgroundDownloader {
               var vid = item.querySelector('video');
               var src = (img && (img.currentSrc || img.src)) || (vid && vid.poster) || '';
               if (src.indexOf('data:') === 0) {
-                if (src.length > 60000 || src.length > thumbBudget) return '';
+                if (src.length > 60000 || src.length > thumbBudget) return {d: '', s: false};
                 thumbBudget -= src.length;
-                return src;
+                // data: 多半是 stripped 模糊图，只作占位，补抓真图替换
+                return {d: src, s: false};
               }
               try {
                 var drawable = null, w = 0, h = 0;
@@ -981,22 +1090,24 @@ final class TelegramBackgroundDownloader {
                 else if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
                   drawable = vid; w = vid.videoWidth; h = vid.videoHeight;
                 }
-                if (!drawable) return '';
+                if (!drawable) return {d: '', s: false};
                 var data = '';
-                var sizes = [160, 120, 96];
+                var sizes = [240, 192, 160, 120];
                 for (var sz = 0; sz < sizes.length && !data; sz++) {
                   var scale = Math.min(1, sizes[sz] / Math.max(w, h));
                   var canvas = document.createElement('canvas');
                   canvas.width = Math.max(1, Math.round(w * scale));
                   canvas.height = Math.max(1, Math.round(h * scale));
                   canvas.getContext('2d').drawImage(drawable, 0, 0, canvas.width, canvas.height);
-                  var attempt = canvas.toDataURL('image/jpeg', 0.6);
+                  var attempt = canvas.toDataURL('image/jpeg', 0.75);
                   if (attempt.length <= 60000) data = attempt;
                 }
-                if (!data || data.length > thumbBudget) return '';
+                if (!data || data.length > thumbBudget) return {d: '', s: false};
                 thumbBudget -= data.length;
-                return data;
-              } catch (e) { return ''; }
+                // 源宽 >=120 才算清晰真封面；canvas stripped 图只有几十像素，
+                // 放大画出来还是糊的，只作占位等补抓替换
+                return {d: data, s: w >= 120};
+              } catch (e) { return {d: '', s: false}; }
             }
             function entryOf(item, rawMid) {
               var kind = 'image';
@@ -1022,7 +1133,8 @@ final class TelegramBackgroundDownloader {
                 var nameEl = item.querySelector('.document-name, .file-name, .FileName, .title');
                 name = ((nameEl && nameEl.textContent) || '').trim().slice(0, 80);
               }
-              return {mid: rawMid, kind: kind, name: name, thumb: thumbOf(item)};
+              var th = thumbOf(item);
+              return {mid: rawMid, kind: kind, name: name, thumb: th.d, thumbSharp: th.s};
             }
             for (var j = 0; j < itemEls.length; j++) {
               var rawId = itemEls[j].getAttribute('data-message-id') || itemEls[j].getAttribute('data-mid');
