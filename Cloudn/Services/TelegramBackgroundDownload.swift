@@ -441,6 +441,14 @@ final class TelegramBackgroundDownloader {
                 return
             }
             if pendingChoices != nil {
+                // 勾选 sheet 弹出后把 holder 压到 sheet 下面，确保全屏
+                // webview 不盖住封面和勾选标记；定位/下载阶段照旧挂在
+                // 窗口上层（挂根视图下可能被 WebKit 判不可见停渲染）
+                if let holder, let window = holder.superview as? UIWindow,
+                   let presented = window.rootViewController?.presentedViewController?.view,
+                   presented.superview === window {
+                    window.insertSubview(holder, belowSubview: presented)
+                }
                 // 等用户勾选：不驱动页面自动流程（免得点开媒体），webview
                 // 保持挂载存活；5 分钟无操作自动取消清理，不常驻耗电
                 if let deadline = selectionDeadline, Date() > deadline {
@@ -473,7 +481,10 @@ final class TelegramBackgroundDownloader {
                             // 模糊占位已有时只接受清晰版替换，不反复刷同一张糊图
                             guard sharp || choices[i].thumbnail == nil else { continue }
                             let base64 = String(encoded[encoded.index(after: comma)...])
-                            if base64.count <= 90_000, let thumb = Data(base64Encoded: base64) {
+                            // 黑图绝不进界面、也不标清晰：标了清晰补抓就停，
+                            // 黑封面永远换不掉（v1.4.18 实测全黑）
+                            if base64.count <= 90_000, let thumb = Data(base64Encoded: base64),
+                               !Self.isNearBlackThumbnail(thumb) {
                                 choices[i].thumbnail = thumb
                                 choices[i].thumbnailSharp = sharp
                                 changed = true
@@ -517,13 +528,14 @@ final class TelegramBackgroundDownloader {
                            let comma = encoded.firstIndex(of: ",") {
                             // 页面内已限尺寸；这里再卡一道，异常大的一律丢弃用占位
                             let base64 = String(encoded[encoded.index(after: comma)...])
-                            if base64.count <= 90_000 { thumb = Data(base64Encoded: base64) }
+                            if base64.count <= 90_000, let decoded = Data(base64Encoded: base64),
+                               !Self.isNearBlackThumbnail(decoded) { thumb = decoded }
                         }
                         choices.append(MediaChoice(
                             mid: midValue,
                             kind: entry["kind"] as? String ?? "image",
                             thumbnail: thumb,
-                            thumbnailSharp: (entry["thumbSharp"] as? NSNumber)?.boolValue ?? false,
+                            thumbnailSharp: thumb != nil && ((entry["thumbSharp"] as? NSNumber)?.boolValue ?? false),
                             name: String((entry["name"] as? String ?? "").prefix(80))))
                     }
                 }
@@ -652,6 +664,26 @@ final class TelegramBackgroundDownloader {
         selectionDeadline = nil
     }
 
+    /// 缩略图是否近乎纯黑（未解码 img / 未播放 video 黑帧画出的图）。
+    /// JS 侧已有像素采样，这里再兜一道：黑图不进勾选界面、更不能标
+    /// 清晰版，否则补抓停止、黑封面永远换不掉。阈值留足余量：黑底
+    /// 红心这类真封面近黑像素约八成，不会被误杀；纯黑矩形是 100%。
+    private static func isNearBlackThumbnail(_ data: Data) -> Bool {
+        guard let image = UIImage(data: data), let cg = image.cgImage else { return true }
+        let side = 16
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        guard let ctx = CGContext(data: &pixels, width: side, height: side,
+                                  bitsPerComponent: 8, bytesPerRow: side * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var nearBlack = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            if pixels[i] < 24, pixels[i + 1] < 24, pixels[i + 2] < 24 { nearBlack += 1 }
+        }
+        return nearBlack * 100 >= side * side * 92
+    }
+
     /// 补抓缩略图（等待勾选期间每秒调用，幂等）。v1.4.16 实测 8 个视频
     /// 只抓到第 1 个封面：WebK 相册气泡里未加载的条目封面是
     /// canvas.canvas-thumbnail（stripped thumbnail 画在画布上、没有 img），
@@ -688,14 +720,18 @@ final class TelegramBackgroundDownloader {
                 // 空白/纯色画布（占位或进度环）不是封面：采样像素，
                 // 全透明或全同一颜色就放弃，交给 fetch/查看器兜底
                 var px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-                var seen = {}, distinct = 0, opaque = 0;
+                var seen = {}, distinct = 0, opaque = 0, nearBlack = 0;
                 for (var pi = 0; pi < px.length; pi += 64) {
                   if (px[pi + 3] < 10) continue;
                   opaque++;
+                  if (px[pi] < 24 && px[pi + 1] < 24 && px[pi + 2] < 24) nearBlack++;
                   var key = (px[pi] >> 4) + ',' + (px[pi + 1] >> 4) + ',' + (px[pi + 2] >> 4);
                   if (!seen[key]) { seen[key] = true; distinct++; }
                 }
-                if (!opaque || distinct < 2) return '';
+                // 未解码 img / 未播放 video 黑帧画出来是纯黑（带压缩噪声
+                // 时 distinct 也能过关）：近黑占比过高一律放弃，保留模糊
+                // 占位等下一轮/查看器兜底，绝不拿黑图顶替（v1.4.18 全黑）
+                if (!opaque || distinct < 2 || nearBlack * 100 >= opaque * 92) return '';
                 var data = canvas.toDataURL('image/jpeg', 0.75);
                 if (data.length <= 60000) return data;
               }
@@ -749,7 +785,7 @@ final class TelegramBackgroundDownloader {
               if (lazy && !imgs[i].src) imgs[i].src = lazy;
               if (!img || (imgs[i].naturalWidth || 0) > (img.naturalWidth || 0)) img = imgs[i];
             }
-            if (img && img.naturalWidth >= 80) {
+            if (img && img.complete && img.naturalWidth >= 80) {
               var idata = draw(img, img.naturalWidth, img.naturalHeight);
               if (idata) return {d: idata, s: img.naturalWidth >= 120};
             }
@@ -781,7 +817,7 @@ final class TelegramBackgroundDownloader {
               var cdata = draw(bestCanvas, bestCanvas.width, bestCanvas.height);
               if (cdata) return {d: cdata, s: bestCanvas.width >= 120};
             }
-            if (img && img.naturalWidth > 0) {
+            if (img && img.complete && img.naturalWidth > 0) {
               var sdata = draw(img, img.naturalWidth, img.naturalHeight);
               if (sdata) return {d: sdata, s: false};
             }
@@ -1076,37 +1112,63 @@ final class TelegramBackgroundDownloader {
                 return {d: src, s: false};
               }
               try {
-                var drawable = null, w = 0, h = 0;
-                // 未懒加载的条目封面在 canvas.canvas-thumbnail 上（没有 img）：
-                // 枚举时先取它，勾选界面一弹就有封面，不用等补抓
-                var canvases = item.querySelectorAll('canvas.canvas-thumbnail, canvas');
-                for (var ci2 = 0; ci2 < canvases.length; ci2++) {
-                  if (canvases[ci2].width >= 10 && canvases[ci2].height >= 10 &&
-                      (!drawable || canvases[ci2].width * canvases[ci2].height > w * h)) {
-                    drawable = canvases[ci2]; w = canvases[ci2].width; h = canvases[ci2].height;
+                // 候选按清晰优先逐个试：已加载 img → video 帧 → canvas
+                // 糊图。每个候选画完都采样像素，纯黑/空白（未解码 img、
+                // 未播放 video 黑帧）直接弃用试下一个——v1.4.18 全屏挂载
+                // 后 img 优先于 canvas，枚举又没有采样，10 个黑图还被
+                // 标成清晰版，补抓不再替换，勾选界面全黑。
+                function drawChecked(drawable, w, h) {
+                 try {
+                  var sizes = [240, 192, 160, 120];
+                  for (var sz = 0; sz < sizes.length; sz++) {
+                    var scale = Math.min(1, sizes[sz] / Math.max(w, h));
+                    var canvas = document.createElement('canvas');
+                    canvas.width = Math.max(1, Math.round(w * scale));
+                    canvas.height = Math.max(1, Math.round(h * scale));
+                    var ctx = canvas.getContext('2d');
+                    ctx.drawImage(drawable, 0, 0, canvas.width, canvas.height);
+                    var px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                    var seen = {}, distinct = 0, opaque = 0, nearBlack = 0;
+                    for (var pi = 0; pi < px.length; pi += 64) {
+                      if (px[pi + 3] < 10) continue;
+                      opaque++;
+                      if (px[pi] < 24 && px[pi + 1] < 24 && px[pi + 2] < 24) nearBlack++;
+                      var key = (px[pi] >> 4) + ',' + (px[pi + 1] >> 4) + ',' + (px[pi + 2] >> 4);
+                      if (!seen[key]) { seen[key] = true; distinct++; }
+                    }
+                    if (!opaque || distinct < 2 || nearBlack * 100 >= opaque * 92) return '';
+                    var attempt = canvas.toDataURL('image/jpeg', 0.75);
+                    if (attempt.length <= 60000) return attempt;
                   }
+                  return '';
+                 } catch (e) { return ''; }
                 }
-                if (img && img.naturalWidth > 0) { drawable = img; w = img.naturalWidth; h = img.naturalHeight; }
-                else if (vid && vid.videoWidth > 0 && vid.readyState >= 2) {
-                  drawable = vid; w = vid.videoWidth; h = vid.videoHeight;
+                var candidates = [];
+                if (img && img.complete && img.naturalWidth > 0)
+                  candidates.push([img, img.naturalWidth, img.naturalHeight]);
+                if (vid && vid.videoWidth > 0 && vid.readyState >= 2)
+                  candidates.push([vid, vid.videoWidth, vid.videoHeight]);
+                // 未懒加载的条目封面在 canvas.canvas-thumbnail 上（没有 img）：
+                // 糊图作最后候选，勾选界面一弹至少有色块占位
+                var canvases = item.querySelectorAll('canvas.canvas-thumbnail, canvas');
+                var bestCanvas = null;
+                for (var ci2 = 0; ci2 < canvases.length; ci2++) {
+                  var cc = canvases[ci2];
+                  if (cc.width >= 10 && cc.height >= 10 &&
+                      (!bestCanvas || cc.width * cc.height > bestCanvas.width * bestCanvas.height))
+                    bestCanvas = cc;
                 }
-                if (!drawable) return {d: '', s: false};
-                var data = '';
-                var sizes = [240, 192, 160, 120];
-                for (var sz = 0; sz < sizes.length && !data; sz++) {
-                  var scale = Math.min(1, sizes[sz] / Math.max(w, h));
-                  var canvas = document.createElement('canvas');
-                  canvas.width = Math.max(1, Math.round(w * scale));
-                  canvas.height = Math.max(1, Math.round(h * scale));
-                  canvas.getContext('2d').drawImage(drawable, 0, 0, canvas.width, canvas.height);
-                  var attempt = canvas.toDataURL('image/jpeg', 0.75);
-                  if (attempt.length <= 60000) data = attempt;
+                if (bestCanvas) candidates.push([bestCanvas, bestCanvas.width, bestCanvas.height]);
+                for (var cdi = 0; cdi < candidates.length; cdi++) {
+                  var cand = candidates[cdi];
+                  var data = drawChecked(cand[0], cand[1], cand[2]);
+                  if (!data || data.length > thumbBudget) continue;
+                  thumbBudget -= data.length;
+                  // 源宽 >=120 且通过黑图采样才算清晰真封面；canvas
+                  // stripped 图只有几十像素，只作占位等补抓替换
+                  return {d: data, s: cand[1] >= 120};
                 }
-                if (!data || data.length > thumbBudget) return {d: '', s: false};
-                thumbBudget -= data.length;
-                // 源宽 >=120 才算清晰真封面；canvas stripped 图只有几十像素，
-                // 放大画出来还是糊的，只作占位等补抓替换
-                return {d: data, s: w >= 120};
+                return {d: '', s: false};
               } catch (e) { return {d: '', s: false}; }
             }
             function entryOf(item, rawMid) {
