@@ -1128,9 +1128,12 @@ extension DownloadEngine {
         }) {
             return existing.id
         }
+        // 失败残留和进程被杀恢复的暂停残留都是上一次的：清掉，免得新下载
+        // 旁边挂着一条旧的满格/中断记录（v1.4.23 实测刚开始就 288/288）
         let stale = items.filter {
             $0.isExternal && $0.request.fileName == request.fileName
-                && $0.request.source == request.source && $0.status == .failed
+                && $0.request.source == request.source
+                && ($0.status == .failed || $0.status == .paused)
         }.map(\.id)
         if !stale.isEmpty {
             items.removeAll { stale.contains($0.id) }
@@ -1156,14 +1159,30 @@ extension DownloadEngine {
               items[i].status == .running || items[i].status == .merging else { return }
         if total > 0 { items[i].totalBytes = total }
         let capped = items[i].totalBytes > 0 ? min(received, items[i].totalBytes) : received
-        if capped > items[i].receivedBytes { items[i].receivedBytes = capped }
-        // 拉满进入保存中：之后是 blob 分片回传/落盘，气泡观察结束不算中断
-        if items[i].totalBytes > 0, items[i].receivedBytes >= items[i].totalBytes,
-           items[i].status == .running {
-            items[i].status = .merging
-            items[i].speed = 0
-            changed(force: true)
+        // 首报即满格不算进度：文件此前下过、气泡还带着缓存状态时，
+        // 刚开始第一轮进度文本就是「288 MB / 288 MB」或 100%（v1.4.23
+        // 实测刚开始就 288/288 保存中）。已下量为 0 时收到满格一律按
+        // 未知忽略，等真实进度（小于总量）或保存信号；真拉满由
+        // downloaded 类/blob 回传的 markExternalSaving 触发，不靠这里。
+        if items[i].status == .running, items[i].receivedBytes == 0,
+           items[i].totalBytes > 0, capped >= items[i].totalBytes {
+            return
         }
+        if capped > items[i].receivedBytes { items[i].receivedBytes = capped }
+        // 注意：这里不再凭已下>=总量进保存中。保存中只能由明确信号
+        // 触发（markExternalSaving：气泡 downloaded / blob 回传开始），
+        // 进度文本再怎么报满也只是进度，不能冒充已拉完在保存。
+    }
+
+    /// 外部任务进入保存中：只由明确信号调用（气泡 downloaded 类出现、
+    /// blob 分片回传开始），不由进度数值推断。保存中后气泡观察结束
+    /// 不算中断，迟到 fail 仍可标（finish 先到才互斥，见 failExternal）。
+    public func markExternalSaving(_ id: UUID) {
+        guard let i = index(id), items[i].isExternal,
+              items[i].status == .running else { return }
+        items[i].status = .merging
+        items[i].speed = 0
+        changed(force: true)
     }
 
     /// 外部任务拉完落盘：文件移入下载目录、任务变已完成（与 importFinishedFile

@@ -164,6 +164,12 @@ final class DownloadStore {
         Task { await engine.updateExternal(id, received: received, total: total) }
     }
 
+    /// 保存中只由明确信号触发（气泡 downloaded / blob 回传开始），
+    /// 不由进度数值推断（v1.4.23 首报满格误进保存中）
+    func markExternalSaving(_ id: UUID) {
+        Task { await engine.markExternalSaving(id) }
+    }
+
     /// 拉完落盘合并进已登记的那条；成功/失败都注销取消器
     @discardableResult
     func finishExternal(_ id: UUID, file: URL, name: String) async throws -> DownloadItem {

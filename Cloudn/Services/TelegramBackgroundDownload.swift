@@ -86,6 +86,9 @@ final class TelegramBackgroundDownloader {
     @ObservationIgnored private var nameByMid: [String: String] = [:]
     /// 已登记进列表的文件条目（每条只登记一次，防落盘合并后轮询又登记一条僵尸）
     @ObservationIgnored private var docBegunMids: Set<String> = []
+    /// 本轮见过真实进度（0<已下<总量）：首报满格是缓存旧状态，
+    /// 没见过真实进度前不许说「已拉取完成，正在保存」
+    @ObservationIgnored private var docSawRealProgress = false
     /// 文件失败回调处理中（防 itemFailed→failTelegramDocument→回调递归）
     @ObservationIgnored private var docFailureHandling = false
     /// 下到封面图已重试过的条目：只重试一次，第二次仍错就明确失败
@@ -153,6 +156,7 @@ final class TelegramBackgroundDownloader {
         kindByMid = [:]
         nameByMid = [:]
         docBegunMids = []
+        docSawRealProgress = false
         coverRetried = []
         thumbPolls = 0
         lastName = ""
@@ -242,6 +246,9 @@ final class TelegramBackgroundDownloader {
         }
         browser.onTelegramDocumentProgress = { id, received, total in
             downloads.updateExternal(id, received: received, total: total)
+        }
+        browser.onTelegramDocumentSaving = { id in
+            downloads.markExternalSaving(id)
         }
         browser.onTelegramDocumentFail = { [weak self] id, message in
             downloads.failExternal(id, message: message)
@@ -687,7 +694,14 @@ final class TelegramBackgroundDownloader {
                     if detail.hasPrefix("document-progress:") {
                         let progress = String(detail.dropFirst("document-progress:".count))
                         let parsed = SnifferBrowser.parseByteText(progress)
-                        if parsed.total > 0, parsed.received >= parsed.total {
+                        if parsed.received > 0, parsed.total > 0,
+                           parsed.received < parsed.total {
+                            docSawRealProgress = true
+                        }
+                        // 首报满格是缓存旧状态（v1.4.23 刚开始就保存中）：
+                        // 见过真实进度后拉满、或页面已报正在保存，才说保存中
+                        if docSawRealProgress, parsed.total > 0,
+                           parsed.received >= parsed.total {
                             status = prefix + "已拉取完成，正在保存文件…"
                         } else if pageStatus.contains("正在保存") {
                             status = prefix + pageStatus

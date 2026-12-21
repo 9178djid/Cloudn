@@ -153,6 +153,9 @@ struct SnifferView: View {
             browser.onTelegramDocumentProgress = { id, received, total in
                 app.downloads.updateExternal(id, received: received, total: total)
             }
+            browser.onTelegramDocumentSaving = { id in
+                app.downloads.markExternalSaving(id)
+            }
             browser.onTelegramDocumentFail = { id, message in
                 app.downloads.failExternal(id, message: message)
             }
@@ -516,6 +519,9 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// 回报字节进度、标失败。begin 返回任务 id（nil 表示没登记上）
     @ObservationIgnored var onTelegramDocumentBegin: (@MainActor (String, Int64) async -> UUID?)?
     @ObservationIgnored var onTelegramDocumentProgress: (@MainActor (UUID, Int64, Int64) -> Void)?
+    /// 保存中明确信号（气泡 downloaded / blob 回传开始）：列表任务进保存中，
+    /// 不由进度数值推断（v1.4.23 首报满格误进保存中）
+    @ObservationIgnored var onTelegramDocumentSaving: (@MainActor (UUID) -> Void)?
     @ObservationIgnored var onTelegramDocumentFail: (@MainActor (UUID, String) -> Void)?
     /// 取消时登记还没回来、迟到登记的任务直接移除记录（不留进行中僵尸）
     @ObservationIgnored var onTelegramDocumentDiscard: (@MainActor (UUID) -> Void)?
@@ -532,6 +538,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored private var telegramDocumentTotal: Int64 = 0
     /// blob 分片回传已开始（bridge start 到达）：保存中，观察结束不判失败
     @ObservationIgnored private var telegramDocumentSaving = false
+    /// blob 回传进度回报节流（分片很密，不逐片刷列表）
+    @ObservationIgnored private var telegramDocumentLastBridgeReport = Date.distantPast
     /// 拉满/保存中却迟迟没落盘的宽限看门狗：超时才真标失败，不留僵尸
     @ObservationIgnored private var telegramDocumentGraceTask: Task<Void, Never>?
     @ObservationIgnored private var telegramBlankTask: Task<Void, Never>?
@@ -790,19 +798,26 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                     // blob 分片回传落盘，不判中断（v1.4.22 误标失败根因：
                     // downloading 类先消失、downloaded 还没挂上就被判停）
                     if ((body["downloaded"] as? NSNumber)?.boolValue ?? false) {
-                        telegramDocumentSaving = true
-                        if telegramDocumentTotal > 0 {
-                            updateTelegramDocument(received: telegramDocumentTotal,
-                                                   total: telegramDocumentTotal)
-                        }
+                        // downloaded 是保存中明确信号，但不把已下量填满：
+                        // 气泡可能带着上次下载的缓存状态，刚开始就报
+                        // downloaded（v1.4.23 288/288 保存中根因之一）。
+                        // 已下量保持真实进度，保存进度由 blob 回传回报；
+                        // JS 侧已要求先见过 downloading 才报这一条。
+                        markTelegramDocumentSaving()
                         telegramStatus = "已拉取完成，正在保存 \(telegramDocumentName)…"
-                        scheduleTelegramDocumentGrace()
                     } else {
                         failTelegramDocument("下载已中断（页面里取消或连接断开），请重新点文件下载")
                     }
                 } else if body["type"] as? String == "document-cancelled" {
                     // 列表里取消已移除记录：只清会话，不再标失败
                     clearTelegramDocumentSession()
+                } else if body["type"] as? String == "document-idle" {
+                    // 点的是已缓存文件（气泡一开始就 downloaded、始终没
+                    // 进入 downloading）：多半是打开预览、没有真下载，
+                    // 登记的占位任务静默移除，不标失败、不留满格记录
+                    if let id = discardTelegramDocumentID() {
+                        onTelegramDocumentDiscard?(id)
+                    }
                 } else if body["type"] as? String == "status" {
                     // 页面侧下载进度/失败（官方下载被 bridge 接住时）：底部状态 + toast，不静默
                     telegramEvent(body["message"] as? String ?? "正在下载…",
@@ -896,6 +911,13 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
 
     func updateTelegramDocument(received: Int64, total: Int64) {
         if total > 0 { telegramDocumentTotal = total }
+        // 首报即满格按未知忽略（缓存气泡的旧状态，v1.4.23 实测刚开始
+        // 就 288/288）：已下量为 0、还没进保存中时，满格不算进度，
+        // 等真实进度或 downloaded/blob 保存信号。引擎侧有同一道闸。
+        if !telegramDocumentSaving, telegramDocumentReceived == 0,
+           telegramDocumentTotal > 0, received >= telegramDocumentTotal {
+            return
+        }
         if received > telegramDocumentReceived { telegramDocumentReceived = received }
         if let id = telegramDocumentID {
             onTelegramDocumentProgress?(id, received, total)
@@ -908,6 +930,25 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
 
     private var telegramDocumentFull: Bool {
         telegramDocumentTotal > 0 && telegramDocumentReceived >= telegramDocumentTotal
+    }
+
+    /// 进入保存中（明确信号：气泡 downloaded / blob 回传开始）：会话标记、
+    /// 列表任务状态、宽限看门狗一起走。登记还没回来时等它回来补标，
+    /// 不把已下量填满——保存进度由 blob 回传字节继续回报。
+    private func markTelegramDocumentSaving() {
+        telegramDocumentSaving = true
+        scheduleTelegramDocumentGrace()
+        if let id = telegramDocumentID {
+            onTelegramDocumentSaving?(id)
+        } else if let beginTask = telegramDocumentBeginTask {
+            let generation = telegramDocumentGeneration
+            Task { [weak self] in
+                guard let id = await beginTask.value, let self,
+                      self.telegramDocumentGeneration == generation,
+                      self.telegramDocumentSaving else { return }
+                self.onTelegramDocumentSaving?(id)
+            }
+        }
     }
 
     /// 清当前文件会话（不标失败）：取消/取走合并时用
@@ -948,9 +989,10 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func failTelegramDocument(_ message: String, force: Bool = false) {
         if !force, telegramDocumentID != nil || telegramDocumentBeginTask != nil,
            telegramDocumentSaving || telegramDocumentFull {
-            telegramDocumentSaving = true
+            // 真实进度拉满后观察结束：同样进保存中宽限（列表状态同步），
+            // 等 blob 回传落盘；首报满格已被闸掉，不会误入这里
+            markTelegramDocumentSaving()
             telegramStatus = "已拉取完成，正在保存 \(telegramDocumentName)…"
-            scheduleTelegramDocumentGrace()
             return
         }
         let id = telegramDocumentID
@@ -1062,11 +1104,12 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 return
             }
             telegramTransfers[id] = TelegramTransfer(url: file, name: name, expectedSize: size, handle: handle)
-            // 文件消息的 blob 回传开始 = 保存中：气泡观察结束不许再判中断
+            // 文件消息的 blob 回传开始 = 保存中明确信号：列表进保存中、
+            // 气泡观察结束不许再判中断。已下量不填满，保存进度由
+            // data 分片字节继续回报（见下）
             if telegramDocumentID != nil || telegramDocumentBeginTask != nil,
                telegramDocumentName == name || telegramDocumentFull {
-                telegramDocumentSaving = true
-                scheduleTelegramDocumentGrace()
+                markTelegramDocumentSaving()
             }
             telegramStatus = "正在保存 \(name)…"
         case "data":
@@ -1099,6 +1142,14 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             // 据此更新 lastActivity），大文件分片回传不被无进度误杀
             if transfer.expectedSize > 0 {
                 telegramStatus = "正在保存 \(transfer.name) · \(ByteFormat.string(transfer.received)) / \(ByteFormat.string(transfer.expectedSize))"
+            }
+            // 保存进度同步列表任务（节流约 0.5 秒）：保存中显示真实
+            // 回传字节，不再靠把已下量填满冒充拉完
+            if telegramDocumentSaving, telegramDocumentName == transfer.name,
+               Date().timeIntervalSince(telegramDocumentLastBridgeReport) > 0.5 {
+                telegramDocumentLastBridgeReport = Date()
+                updateTelegramDocument(received: transfer.received,
+                                       total: transfer.expectedSize)
             }
         case "end":
             guard var transfer = telegramTransfers.removeValue(forKey: id) else { return }
@@ -2124,12 +2175,23 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
               status('正在下载 ' + fileName + ' · ' + text);
               docPost({type: 'document-progress-text', text: text});
             }
-            if (downloaded) {
-              // 拉完进入保存：通知原生宽限等 blob 回传落盘，不判中断
+            if (downloaded && sawDownloading) {
+              // 本轮真拉过又拉完进入保存：通知原生宽限等 blob 回传
+              // 落盘，不判中断。没见过 downloading 的 downloaded 是
+              // 上次下载留下的缓存状态（v1.4.23 刚开始就保存中满格），
+              // 不能当本轮已拉完，继续观察等它真进入 downloading
               clearInterval(docWatch);
               docWatch = null;
               status(fileName + ' 已拉取完成，正在保存…');
               docPost({type: 'document-stopped', downloaded: true});
+              return;
+            }
+            if (downloaded && !sawDownloading && Date.now() - started > 15000) {
+              // 点的是已缓存文件且始终没开始拉取：多半打开预览，
+              // 撤掉占位登记，不标失败、不留满格记录
+              clearInterval(docWatch);
+              docWatch = null;
+              docPost({type: 'document-idle'});
               return;
             }
             if (!downloading && Date.now() - started > 5000) {

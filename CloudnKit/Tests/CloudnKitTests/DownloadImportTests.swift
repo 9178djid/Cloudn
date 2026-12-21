@@ -109,10 +109,22 @@ extension DownloadImportTests {
         XCTAssertEqual(again, id, "同一文件只登记一条")
         var items = await engine.snapshot()
         XCTAssertEqual(items.count, 1)
-        // 拉满进保存中，观察结束误标失败，随后文件真到：复活成完成
+        // 首报即满格是缓存旧状态：已下量保持 0、不进保存中（v1.4.23
+        // 实测刚开始就 288/288 保存中）；真实进度后拉满也只算进度，
+        // 保存中要等明确信号 markExternalSaving
         await engine.updateExternal(id, received: 100, total: 100)
         items = await engine.snapshot()
+        XCTAssertEqual(items[0].receivedBytes, 0, "首报满格按未知忽略")
+        XCTAssertEqual(items[0].status, .running)
+        await engine.updateExternal(id, received: 40, total: 100)
+        await engine.updateExternal(id, received: 100, total: 100)
+        items = await engine.snapshot()
+        XCTAssertEqual(items[0].receivedBytes, 100)
+        XCTAssertEqual(items[0].status, .running, "进度拉满不推断保存中")
+        await engine.markExternalSaving(id)
+        items = await engine.snapshot()
         XCTAssertEqual(items[0].status, .merging)
+        // 观察结束误标失败，随后文件真到：复活成完成
         await engine.failExternal(id, message: "下载已中断")
         let source = base.appendingPathComponent("X.ipa")
         try Data(repeating: 7, count: 100).write(to: source)
