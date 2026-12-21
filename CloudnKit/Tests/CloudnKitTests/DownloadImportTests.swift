@@ -96,4 +96,68 @@ extension DownloadImportTests {
         XCTAssertNil(items.first { $0.id == cancelID })
         XCTAssertEqual(items.count, 1)
     }
+
+    /// v1.4.22 双登记竞态：同一文件重复登记只一条；误标失败后文件
+    /// 真到要复活合并；落盘合并中迟到的 fail 不许覆盖；没带 id 的
+    /// 落盘按同名合并外部任务，不另建一条完成。
+    func testExternalDuplicateBeginAndFailFinishRace() async throws {
+        let engine = makeEngine()
+        let request = DownloadRequest(url: "https://t.me/example/1", fileName: "X.ipa",
+                                      expectedSize: 100, source: "Telegram")
+        let id = await engine.beginExternal(request: request)
+        let again = await engine.beginExternal(request: request)
+        XCTAssertEqual(again, id, "同一文件只登记一条")
+        var items = await engine.snapshot()
+        XCTAssertEqual(items.count, 1)
+        // 拉满进保存中，观察结束误标失败，随后文件真到：复活成完成
+        await engine.updateExternal(id, received: 100, total: 100)
+        items = await engine.snapshot()
+        XCTAssertEqual(items[0].status, .merging)
+        await engine.failExternal(id, message: "下载已中断")
+        let source = base.appendingPathComponent("X.ipa")
+        try Data(repeating: 7, count: 100).write(to: source)
+        let done = try await engine.finishExternal(id, output: source, fileName: "X.ipa")
+        XCTAssertEqual(done.status, .completed)
+        XCTAssertNil(done.errorMessage)
+        items = await engine.snapshot()
+        XCTAssertEqual(items.count, 1, "不留失败残留、不另建完成")
+        // 已完成后再迟到 fail / 重复 finish 都不许改状态、不另建
+        await engine.failExternal(id, message: "下载已中断")
+        let dup = base.appendingPathComponent("X-dup.ipa")
+        try Data(repeating: 7, count: 100).write(to: dup)
+        _ = try await engine.finishExternal(id, output: dup, fileName: "X.ipa")
+        items = await engine.snapshot()
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items[0].status, .completed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dup.path), "重复临时文件删掉")
+    }
+
+    func testImportMergesSameNameExternalWithoutID() async throws {
+        let engine = makeEngine()
+        let id = await engine.beginExternal(request: DownloadRequest(
+            url: "https://t.me/example/2", fileName: "Y.ipa", expectedSize: 50, source: "Telegram"))
+        await engine.updateExternal(id, received: 50, total: 50)
+        await engine.failExternal(id, message: "下载已中断")
+        let source = base.appendingPathComponent("Y.ipa")
+        try Data(repeating: 3, count: 50).write(to: source)
+        let done = try await engine.importFinishedFile(source, request: DownloadRequest(
+            url: "https://t.me/example/2", fileName: "Y.ipa", kind: .file, source: "Telegram"))
+        XCTAssertEqual(done.id, id, "同名外部任务合并，不另建")
+        XCTAssertEqual(done.status, .completed)
+        let items = await engine.snapshot()
+        XCTAssertEqual(items.count, 1)
+    }
+
+    func testBeginExternalClearsStaleFailedSameName() async throws {
+        let engine = makeEngine()
+        let request = DownloadRequest(url: "", fileName: "Z.ipa", expectedSize: 10, source: "Telegram")
+        let first = await engine.beginExternal(request: request)
+        await engine.failExternal(first, message: "下载已中断")
+        let retry = await engine.beginExternal(request: request)
+        XCTAssertNotEqual(retry, first)
+        let items = await engine.snapshot()
+        XCTAssertEqual(items.count, 1, "重试清掉失败残留")
+        XCTAssertEqual(items[0].status, .running)
+        XCTAssertEqual(items[0].receivedBytes, 0, "刚开始已下量为 0，不填满")
+    }
 }

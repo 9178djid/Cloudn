@@ -526,6 +526,14 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored private var telegramDocumentName = ""
     @ObservationIgnored private var telegramDocumentBeginTask: Task<UUID?, Never>?
     @ObservationIgnored private var telegramDocumentPendingProgress: (received: Int64, total: Int64)?
+    /// 当前文件已拉到的字节（只涨不退）：拉满后气泡观察结束是保存中、
+    /// 不是中断，fail 要先过这一关（v1.4.22 拉满 288MB 被误标失败）
+    @ObservationIgnored private var telegramDocumentReceived: Int64 = 0
+    @ObservationIgnored private var telegramDocumentTotal: Int64 = 0
+    /// blob 分片回传已开始（bridge start 到达）：保存中，观察结束不判失败
+    @ObservationIgnored private var telegramDocumentSaving = false
+    /// 拉满/保存中却迟迟没落盘的宽限看门狗：超时才真标失败，不留僵尸
+    @ObservationIgnored private var telegramDocumentGraceTask: Task<Void, Never>?
     @ObservationIgnored private var telegramBlankTask: Task<Void, Never>?
     /// 程序缓存自愈已尝试次数：本会话最多两次，防循环；不设跨会话冷却，
     /// 免得第一次因没开代理失败后一小时内再也不恢复
@@ -715,7 +723,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             try? FileManager.default.removeItem(at: transfer.url)
         }
         telegramTransfers = [:]
-        failTelegramDocument("下载已中断（切换了网页版版本），请重新点文件下载")
+        failTelegramDocument("下载已中断（切换了网页版版本），请重新点文件下载", force: true)
         telegramVersionA.toggle()
         telegramBlank = false
         telegramStatus = nil
@@ -777,18 +785,24 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                         updateTelegramDocument(received: parsed.received, total: parsed.total)
                     }
                 } else if body["type"] as? String == "document-stopped" {
-                    // 气泡停止 downloading 且没变成 downloaded：多半是用户在页面里
-                    // 点了取消或拉取中断。已拉完保存中的不走这里（downloaded=true）
-                    if !((body["downloaded"] as? NSNumber)?.boolValue ?? false) {
+                    // 气泡停止 downloading：没拉满多半是页面里取消/中断；
+                    // 已拉满（downloaded 或进度到总量）是进入保存，宽限等
+                    // blob 分片回传落盘，不判中断（v1.4.22 误标失败根因：
+                    // downloading 类先消失、downloaded 还没挂上就被判停）
+                    if ((body["downloaded"] as? NSNumber)?.boolValue ?? false) {
+                        telegramDocumentSaving = true
+                        if telegramDocumentTotal > 0 {
+                            updateTelegramDocument(received: telegramDocumentTotal,
+                                                   total: telegramDocumentTotal)
+                        }
+                        telegramStatus = "已拉取完成，正在保存 \(telegramDocumentName)…"
+                        scheduleTelegramDocumentGrace()
+                    } else {
                         failTelegramDocument("下载已中断（页面里取消或连接断开），请重新点文件下载")
                     }
                 } else if body["type"] as? String == "document-cancelled" {
                     // 列表里取消已移除记录：只清会话，不再标失败
-                    telegramDocumentGeneration += 1
-                    telegramDocumentID = nil
-                    telegramDocumentBeginTask = nil
-                    telegramDocumentPendingProgress = nil
-                    telegramDocumentName = ""
+                    clearTelegramDocumentSession()
                 } else if body["type"] as? String == "status" {
                     // 页面侧下载进度/失败（官方下载被 bridge 接住时）：底部状态 + toast，不静默
                     telegramEvent(body["message"] as? String ?? "正在下载…",
@@ -851,10 +865,15 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         if telegramDocumentID != nil || telegramDocumentBeginTask != nil {
             if telegramDocumentName == name { return }
             // 上一条还没结束又开始新文件：旧的按中断标失败，不留僵尸进行中
-            failTelegramDocument("下载已中断（开始了新的文件下载），请重新下载")
+            failTelegramDocument("下载已中断（开始了新的文件下载），请重新下载", force: true)
         }
         telegramDocumentName = name
         telegramDocumentPendingProgress = nil
+        telegramDocumentReceived = 0
+        telegramDocumentTotal = size
+        telegramDocumentSaving = false
+        telegramDocumentGraceTask?.cancel()
+        telegramDocumentGraceTask = nil
         guard let onTelegramDocumentBegin else { return }
         let generation = telegramDocumentGeneration
         telegramDocumentBeginTask = Task { [weak self] in
@@ -876,6 +895,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     }
 
     func updateTelegramDocument(received: Int64, total: Int64) {
+        if total > 0 { telegramDocumentTotal = total }
+        if received > telegramDocumentReceived { telegramDocumentReceived = received }
         if let id = telegramDocumentID {
             onTelegramDocumentProgress?(id, received, total)
         } else if telegramDocumentBeginTask != nil {
@@ -885,16 +906,56 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         }
     }
 
-    /// 文件消息失败/中断：列表任务标失败留记录。登记还没回来时等它回来再标，
-    /// 免得任务刚登记上就成没人管的进行中僵尸。
-    func failTelegramDocument(_ message: String) {
+    private var telegramDocumentFull: Bool {
+        telegramDocumentTotal > 0 && telegramDocumentReceived >= telegramDocumentTotal
+    }
+
+    /// 清当前文件会话（不标失败）：取消/取走合并时用
+    private func clearTelegramDocumentSession() {
         telegramDocumentGeneration += 1
-        let id = telegramDocumentID
-        let beginTask = telegramDocumentBeginTask
         telegramDocumentID = nil
         telegramDocumentBeginTask = nil
         telegramDocumentPendingProgress = nil
         telegramDocumentName = ""
+        telegramDocumentReceived = 0
+        telegramDocumentTotal = 0
+        telegramDocumentSaving = false
+        telegramDocumentGraceTask?.cancel()
+        telegramDocumentGraceTask = nil
+    }
+
+    /// 拉满/保存中宽限：blob 分片回传 288MB 要几十秒到几分钟，期间
+    /// 观察结束不判失败；10 分钟还没落盘才真标失败（回传真死了）。
+    /// 落盘取走 id 时会话已清，看门狗按代次判废自动失效。
+    private func scheduleTelegramDocumentGrace() {
+        guard telegramDocumentGraceTask == nil else { return }
+        let generation = telegramDocumentGeneration
+        telegramDocumentGraceTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(600))
+            guard let self, !Task.isCancelled,
+                  self.telegramDocumentGeneration == generation,
+                  self.telegramDocumentID != nil || self.telegramDocumentBeginTask != nil
+            else { return }
+            self.failTelegramDocument("保存超时（文件已拉完但没存进下载列表），请重新点文件下载",
+                                      force: true)
+        }
+    }
+
+    /// 文件消息失败/中断：列表任务标失败留记录。登记还没回来时等它回来再标，
+    /// 免得任务刚登记上就成没人管的进行中僵尸。
+    /// 已拉满或正在保存回传时，观察结束类失败先宽限等落盘（force 的真
+    /// 失败——保存出错/页面关闭/换版本/新文件——不宽限，立即标）。
+    func failTelegramDocument(_ message: String, force: Bool = false) {
+        if !force, telegramDocumentID != nil || telegramDocumentBeginTask != nil,
+           telegramDocumentSaving || telegramDocumentFull {
+            telegramDocumentSaving = true
+            telegramStatus = "已拉取完成，正在保存 \(telegramDocumentName)…"
+            scheduleTelegramDocumentGrace()
+            return
+        }
+        let id = telegramDocumentID
+        let beginTask = telegramDocumentBeginTask
+        clearTelegramDocumentSession()
         if let id {
             onTelegramDocumentFail?(id, message)
         } else if let beginTask {
@@ -914,54 +975,36 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             telegramDocumentBeginTask = nil
         }
         let id = telegramDocumentID
-        telegramDocumentID = nil
-        telegramDocumentPendingProgress = nil
-        telegramDocumentName = ""
+        clearTelegramDocumentSession()
         return id
     }
 
     /// 取消时取走 id（owner 移除列表记录用），不等登记
     func discardTelegramDocumentID() -> UUID? {
-        telegramDocumentGeneration += 1
         let id = telegramDocumentID
-        telegramDocumentID = nil
-        telegramDocumentBeginTask = nil
-        telegramDocumentPendingProgress = nil
-        telegramDocumentName = ""
+        clearTelegramDocumentSession()
         return id
     }
 
     /// 真停页面里的文件拉取：abort bridge 的 stream fetch，并点正在 downloading
     /// 的文件气泡让 WebK 取消 MTProto 拉取（WebK 点下载中的文件即取消）。
     func cancelTelegramPageDownload() {
-        telegramDocumentGeneration += 1
-        telegramDocumentID = nil
-        telegramDocumentBeginTask = nil
-        telegramDocumentPendingProgress = nil
-        telegramDocumentName = ""
+        clearTelegramDocumentSession()
         webView.evaluateJavaScript(
             "window.__cloudnCancelTGDownload && window.__cloudnCancelTGDownload()", completionHandler: nil)
     }
 
-    /// 解析气泡进度文本（"12.3 MB / 287.8 MB"、"12.3/287.8 MB"、"287.8 MB"）
-    /// 为字节数。单位按 1024 进制（WebK formatBytes 用 1024），只作进度展示，
-    /// 与真实大小差一点不影响落盘校验。
+    /// 解析气泡进度文本为字节数。严格分清三种格式（v1.4.22 实测
+    /// 刚开始就显示已下 288MB 满格）：
+    /// - "12.3 MB / 287.8 MB"、"12.3/287.8 MB"：斜杠分隔才是已下/总；
+    /// - "287.8 MB"：只有总大小，已下量未知记 0，绝不填满；
+    /// - "45% · 287.8 MB" / "287.8 MB · 45%"：百分比乘总大小算已下。
+    /// 裸数字（日期、计数、文件名里的版本号）不算字节，一律忽略。
+    /// 单位按 1024 进制（WebK formatBytes 用 1024），只作进度展示。
     static func parseByteText(_ text: String) -> (received: Int64, total: Int64) {
-        let pattern = #"([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|MB|GB|TB)?"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
-            return (0, 0)
-        }
-        let ns = text as NSString
-        var values: [(Double, String?)] = []
-        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
-            guard let value = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: ".")) else { continue }
-            let unit = match.range(at: 2).location == NSNotFound ? nil : ns.substring(with: match.range(at: 2)).uppercased()
-            values.append((value, unit))
-            if values.count == 2 { break }
-        }
-        func bytes(_ value: Double, _ unit: String?) -> Int64 {
+        func bytes(_ value: Double, _ unit: String) -> Int64 {
             let power: Double
-            switch unit {
+            switch unit.uppercased() {
             case "KB": power = 1
             case "MB": power = 2
             case "GB": power = 3
@@ -970,14 +1013,36 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             }
             return Int64(value * pow(1024, power))
         }
-        if values.count >= 2 {
-            // "12.3/287.8 MB"：前一个没单位时继承后一个
-            return (bytes(values[0].0, values[0].1 ?? values[1].1), bytes(values[1].0, values[1].1))
+        let ns = text as NSString
+        // 已下/总：斜杠两侧都要是数值，右侧必须带单位，左侧可继承
+        let pairPattern = #"([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|MB|GB|TB)?\s*/\s*([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|MB|GB|TB)"#
+        if let regex = try? NSRegularExpression(pattern: pairPattern, options: .caseInsensitive),
+           let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+           let receivedValue = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: ".")),
+           let totalValue = Double(ns.substring(with: match.range(at: 3)).replacingOccurrences(of: ",", with: ".")) {
+            let totalUnit = ns.substring(with: match.range(at: 4))
+            let receivedUnit = match.range(at: 2).location == NSNotFound
+                ? totalUnit : ns.substring(with: match.range(at: 2))
+            let total = bytes(totalValue, totalUnit)
+            // 已下大于总多半是文本顺序/格式变了：宁可未知也不填满误判拉满
+            let received = bytes(receivedValue, receivedUnit)
+            return (received <= total ? received : 0, total)
         }
-        if let only = values.first, only.1 != nil {
-            return (0, bytes(only.0, only.1))
+        // 单个带单位数值 = 总大小；带百分比时按百分比算已下
+        let singlePattern = #"([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|MB|GB|TB)\b"#
+        guard let regex = try? NSRegularExpression(pattern: singlePattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              let totalValue = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: "."))
+        else { return (0, 0) }
+        let total = bytes(totalValue, ns.substring(with: match.range(at: 2)))
+        let percentPattern = #"([0-9]+(?:[.,][0-9]+)?)\s*%"#
+        if let percentRegex = try? NSRegularExpression(pattern: percentPattern),
+           let percentMatch = percentRegex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+           let percent = Double(ns.substring(with: percentMatch.range(at: 1)).replacingOccurrences(of: ",", with: ".")),
+           percent >= 0, percent <= 100 {
+            return (Int64(Double(total) * percent / 100), total)
         }
-        return (0, 0)
+        return (0, total)
     }
 
     /// JS bridge 回传：start（文件名/大小）→ data（base64 分片，带序号）→ end / error。
@@ -997,6 +1062,12 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 return
             }
             telegramTransfers[id] = TelegramTransfer(url: file, name: name, expectedSize: size, handle: handle)
+            // 文件消息的 blob 回传开始 = 保存中：气泡观察结束不许再判中断
+            if telegramDocumentID != nil || telegramDocumentBeginTask != nil,
+               telegramDocumentName == name || telegramDocumentFull {
+                telegramDocumentSaving = true
+                scheduleTelegramDocumentGrace()
+            }
             telegramStatus = "正在保存 \(name)…"
         case "data":
             guard var transfer = telegramTransfers[id],
@@ -1024,6 +1095,8 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             transfer.received += Int64(data.count)
             transfer.nextSeq += 1
             telegramTransfers[id] = transfer
+            // 回传进度续命宽限看门狗的活动判定靠状态文案变化（后台轮询
+            // 据此更新 lastActivity），大文件分片回传不被无进度误杀
             if transfer.expectedSize > 0 {
                 telegramStatus = "正在保存 \(transfer.name) · \(ByteFormat.string(transfer.received)) / \(ByteFormat.string(transfer.expectedSize))"
             }
@@ -1071,14 +1144,17 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             try? transfer.handle?.close()
             try? FileManager.default.removeItem(at: transfer.url)
         }
-        failTelegramDocument(message)
+        failTelegramDocument(message, force: true)
         telegramEvent(message, error: true)
     }
 
     private func telegramEvent(_ message: String, error: Bool) {
         telegramStatus = message
-        // 页面报下载/保存失败时，已登记的文件任务一并标失败，不留进行中僵尸
-        if error, message.contains("失败") { failTelegramDocument(message) }
+        // 页面报下载/保存失败时，已登记的文件任务一并标失败，不留进行中僵尸；
+        // 保存失败是真失败（回传已死），不走拉满宽限
+        if error, message.contains("失败") {
+            failTelegramDocument(message, force: message.contains("保存失败"))
+        }
         onTelegramEvent?(message, error)
     }
 
@@ -1259,7 +1335,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             try? FileManager.default.removeItem(at: transfer.url)
         }
         telegramTransfers = [:]
-        failTelegramDocument("下载已中断（页面已关闭），请重新点文件下载")
+        failTelegramDocument("下载已中断（页面已关闭），请重新点文件下载", force: true)
         let ucc = webView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: "cloudnSniff")
         ucc.removeScriptMessageHandler(forName: "cloudnMSE")
@@ -1415,7 +1491,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         if let entry = nativeDownloads.removeValue(forKey: ObjectIdentifier(download)) {
             try? FileManager.default.removeItem(at: entry.url)
-            failTelegramDocument("保存失败：\(error.localizedDescription)")
+            failTelegramDocument("保存失败：\(error.localizedDescription)", force: true)
             telegramEvent("保存失败：\(error.localizedDescription)", error: true)
         }
     }
@@ -2021,22 +2097,51 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           var sizeEl0 = doc.querySelector('.document-size');
           docPost({type: 'document-start', name: fileName,
             sizeText: ((sizeEl0 && sizeEl0.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60)});
-          var started = Date.now(), lastText = '';
+          var started = Date.now(), lastText = '', stoppedPolls = 0, sawDownloading = false;
           docWatch = setInterval(function(){
-            var sizeEl = doc.querySelector('.document-size');
+            // 虚拟列表会重渲染气泡：旧 doc 节点可能已被替换、类名冻结，
+            // 每轮按文件名重查活节点（同名多个时优先带 downloading 的）
+            var live = doc;
+            if (!document.contains(doc)) {
+              var docs = document.querySelectorAll('.document');
+              live = null;
+              for (var di = 0; di < docs.length; di++) {
+                var dn = docs[di].querySelector('.document-name');
+                if (dn && dn.textContent.replace(/\s+/g, ' ').trim().slice(0, 60) === fileName) {
+                  live = docs[di];
+                  if (live.classList.contains('downloading') || live.classList.contains('downloaded')) break;
+                }
+              }
+              if (live) doc = live;
+            }
+            var sizeEl = live && live.querySelector('.document-size');
             var text = ((sizeEl && sizeEl.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
-            var downloading = doc.classList && doc.classList.contains('downloading');
-            var downloaded = doc.classList && doc.classList.contains('downloaded');
+            var downloading = !!(live && live.classList && live.classList.contains('downloading'));
+            var downloaded = !!(live && live.classList && live.classList.contains('downloaded'));
+            if (downloading) { sawDownloading = true; stoppedPolls = 0; }
             if (downloading && text && text !== lastText) {
               lastText = text;
               status('正在下载 ' + fileName + ' · ' + text);
               docPost({type: 'document-progress-text', text: text});
             }
-            if ((!downloading && Date.now() - started > 5000) || Date.now() - started > 1800000) {
+            if (downloaded) {
+              // 拉完进入保存：通知原生宽限等 blob 回传落盘，不判中断
               clearInterval(docWatch);
               docWatch = null;
-              if (downloaded) status(fileName + ' 已拉取完成，正在保存…');
-              else docPost({type: 'document-stopped', downloaded: false});
+              status(fileName + ' 已拉取完成，正在保存…');
+              docPost({type: 'document-stopped', downloaded: true});
+              return;
+            }
+            if (!downloading && Date.now() - started > 5000) {
+              // downloading 类消失可能是拉满瞬间 downloaded 还没挂上、
+              // 或节点重渲染：连续 15 秒都没回来才判中断，期间原生侧
+              // 若已拉满/保存中还会再宽限（v1.4.22 误标失败）
+              stoppedPolls++;
+              if (stoppedPolls >= 15 || Date.now() - started > 1800000) {
+                clearInterval(docWatch);
+                docWatch = null;
+                docPost({type: 'document-stopped', downloaded: false});
+              }
             }
           }, 1000);
         } catch (err) {}

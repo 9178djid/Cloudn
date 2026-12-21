@@ -919,7 +919,7 @@ struct DownloadRow: View {
             if case .dash = item.request.kind { return (item.phase == 0 ? "视频轨 " : "音轨 ") + ByteFormat.speed(item.speed) }
             return ByteFormat.speed(item.speed) + eta
         case .paused: return item.isExternal ? "已中断" : "已暂停"
-        case .merging: return "合并中"
+        case .merging: return item.isExternal ? "Telegram 保存中" : "合并中"
         case .failed: return "失败"
         case .completed: return item.finishedAt.map { $0.formatted(.relative(presentation: .named)) } ?? "已完成"
         }

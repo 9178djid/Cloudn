@@ -26,6 +26,9 @@ public actor DownloadEngine {
     private var runners: [UUID: Task<Void, Never>] = [:]
     private var progress: [UUID: TransferProgress] = [:]
     private var lastBytes: [UUID: (Int64, Date)] = [:]
+    /// 正在 finishExternal 落盘合并的外部任务：这期间迟到的 fail 不许覆盖
+    /// （v1.4.22 实测拉满 288MB 后观察结束先标失败、落盘又另建一条完成）
+    private var finishingExternal: Set<UUID> = []
     /// 后台会话里各分片已收到、但还没写回数据文件的字节数（只用于显示进度）
     private var backgroundBytes: [UUID: [Int: Int64]] = [:]
     /// 上次因后台进度推送列表的时间：十几段同时回报时每秒可能几十次，推送限流到每 0.5 秒一次
@@ -1114,6 +1117,25 @@ extension DownloadEngine {
     /// 不另建一条。引擎不下载它、不占并发名额。
     @discardableResult
     public func beginExternal(request: DownloadRequest) -> UUID {
+        // 同一文件只登记一条：后台轮询、手动页点击、stream 保存三条路径
+        // 可能先后为同一文件登记（v1.4.22 实测一条误标失败、一条完成）。
+        // 已有同名进行中/保存中的直接复用；同名失败残留是上一次的，清掉
+        // 免得重试成功后列表里还挂着一条失败。
+        if let existing = items.first(where: {
+            $0.isExternal && $0.request.fileName == request.fileName
+                && $0.request.source == request.source
+                && ($0.status == .running || $0.status == .merging)
+        }) {
+            return existing.id
+        }
+        let stale = items.filter {
+            $0.isExternal && $0.request.fileName == request.fileName
+                && $0.request.source == request.source && $0.status == .failed
+        }.map(\.id)
+        if !stale.isEmpty {
+            items.removeAll { stale.contains($0.id) }
+            for id in stale { lastBytes[id] = nil }
+        }
         var req = request
         req.kind = .external
         var item = DownloadItem(request: req)
@@ -1130,10 +1152,18 @@ extension DownloadEngine {
     /// 已结束/已取消的任务忽略迟到回报。发布由 tick 每 0.5 秒合并，
     /// 这里不直接 publish，免得页面高频回报刷爆列表重绘。
     public func updateExternal(_ id: UUID, received: Int64, total: Int64) {
-        guard let i = index(id), items[i].isExternal, items[i].status == .running else { return }
+        guard let i = index(id), items[i].isExternal,
+              items[i].status == .running || items[i].status == .merging else { return }
         if total > 0 { items[i].totalBytes = total }
         let capped = items[i].totalBytes > 0 ? min(received, items[i].totalBytes) : received
         if capped > items[i].receivedBytes { items[i].receivedBytes = capped }
+        // 拉满进入保存中：之后是 blob 分片回传/落盘，气泡观察结束不算中断
+        if items[i].totalBytes > 0, items[i].receivedBytes >= items[i].totalBytes,
+           items[i].status == .running {
+            items[i].status = .merging
+            items[i].speed = 0
+            changed(force: true)
+        }
     }
 
     /// 外部任务拉完落盘：文件移入下载目录、任务变已完成（与 importFinishedFile
@@ -1142,9 +1172,21 @@ extension DownloadEngine {
     @discardableResult
     public func finishExternal(_ id: UUID, output: URL, fileName: String? = nil) async throws -> DownloadItem {
         guard let i = index(id), items[i].isExternal else { throw CloudnError("下载已取消") }
+        // 已完成又迟到一份同文件：删掉重复临时文件，返回已完成那条，
+        // 不另建、不报错误杀调用方
+        if items[i].status == .completed {
+            try? FileManager.default.removeItem(at: output)
+            return items[i]
+        }
         if let fileName, !fileName.isEmpty { items[i].request.fileName = fileName }
+        // 文件真到了就是成功：此前被观察结束误标失败的在这里复活合并，
+        // 不留失败残留、更不另建一条完成（v1.4.22 双登记根因）
+        items[i].errorMessage = nil
+        items[i].finishedAt = nil
         items[i].status = .merging
+        finishingExternal.insert(id)
         await finish(id, output: output)
+        finishingExternal.remove(id)
         guard let j = index(id) else { throw CloudnError("保存失败") }
         if items[j].status == .completed { return items[j] }
         throw CloudnError(items[j].errorMessage ?? "保存失败")
@@ -1152,7 +1194,12 @@ extension DownloadEngine {
 
     /// 外部任务失败：留在列表标失败并说明原因，不静默消失（重试回来源页面）
     public func failExternal(_ id: UUID, message: String) {
-        guard let i = index(id), items[i].isExternal, items[i].status.isActive else { return }
+        // finish/fail 互斥：已在落盘合并（finish 先到）或已结束的，
+        // 迟到的 fail 一律忽略；保存中（merging 但还没落盘）真失败仍可标
+        guard let i = index(id), items[i].isExternal,
+              items[i].status == .running
+                || (items[i].status == .merging && !finishingExternal.contains(id))
+        else { return }
         items[i].status = .failed
         items[i].speed = 0
         items[i].errorMessage = message
@@ -1168,7 +1215,9 @@ extension DownloadEngine {
 
     /// 外部任务取消：整条移除（页面拉取由调用方先真停），不留失败记录
     public func removeExternal(_ id: UUID) {
-        guard let i = index(id), items[i].isExternal else { return }
+        // 正在落盘合并的不许移除：文件马上就存好，移除会让 finish 找不到
+        // 记录、状态与已落盘文件不一致（Gemini 审核采纳）
+        guard let i = index(id), items[i].isExternal, !finishingExternal.contains(id) else { return }
         items.remove(at: i)
         lastBytes[id] = nil
         changed(force: true)
@@ -1177,6 +1226,16 @@ extension DownloadEngine {
 
     @discardableResult
     public func importFinishedFile(_ file: URL, request: DownloadRequest) async throws -> DownloadItem {
+        // Telegram 文件已先登记外部任务、但落盘时没带上 id（会话被迟到
+        // 失败清掉等）：同名外部任务直接合并完成，不另建一条、失败残留
+        // 一并复活清掉（v1.4.22 一条失败 288/288、一条完成双登记）
+        if request.source == "Telegram",
+           let existing = items.first(where: {
+               $0.isExternal && $0.request.fileName == request.fileName
+                   && ($0.status == .running || $0.status == .merging || $0.status == .failed)
+           }) {
+            return try await finishExternal(existing.id, output: file, fileName: request.fileName)
+        }
         var item = DownloadItem(request: request)
         // 不是 queued：调度器不会去下载它
         item.status = .merging

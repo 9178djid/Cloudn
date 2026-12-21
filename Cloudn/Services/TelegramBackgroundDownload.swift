@@ -86,6 +86,8 @@ final class TelegramBackgroundDownloader {
     @ObservationIgnored private var nameByMid: [String: String] = [:]
     /// 已登记进列表的文件条目（每条只登记一次，防落盘合并后轮询又登记一条僵尸）
     @ObservationIgnored private var docBegunMids: Set<String> = []
+    /// 文件失败回调处理中（防 itemFailed→failTelegramDocument→回调递归）
+    @ObservationIgnored private var docFailureHandling = false
     /// 下到封面图已重试过的条目：只重试一次，第二次仍错就明确失败
     @ObservationIgnored private var coverRetried: Set<String> = []
     /// 等待勾选期间补抓缩略图的轮次（有界，抓满或超轮次即停）
@@ -241,8 +243,17 @@ final class TelegramBackgroundDownloader {
         browser.onTelegramDocumentProgress = { id, received, total in
             downloads.updateExternal(id, received: received, total: total)
         }
-        browser.onTelegramDocumentFail = { id, message in
+        browser.onTelegramDocumentFail = { [weak self] id, message in
             downloads.failExternal(id, message: message)
+            // 列表已标失败，顶部卡片/灵动岛同步收尾，不再假装还在下载
+            // （v1.4.22 列表失败、卡片仍显示正在下载）。itemFailed 会
+            // 回头调 failTelegramDocument，用标记防递归。
+            guard let self, !self.finished, self.awaitingFile, !self.docFailureHandling
+            else { return }
+            self.docFailureHandling = true
+            self.awaitingFile = false
+            self.itemFailed(message)
+            self.docFailureHandling = false
         }
         browser.onTelegramDocumentDiscard = { id in
             downloads.removeExternalRecord(id)
@@ -675,7 +686,14 @@ final class TelegramBackgroundDownloader {
                     if documentSince == nil { documentSince = Date() }
                     if detail.hasPrefix("document-progress:") {
                         let progress = String(detail.dropFirst("document-progress:".count))
-                        status = prefix + "正在下载文件" + (progress.isEmpty ? "…" : " · \(progress)")
+                        let parsed = SnifferBrowser.parseByteText(progress)
+                        if parsed.total > 0, parsed.received >= parsed.total {
+                            status = prefix + "已拉取完成，正在保存文件…"
+                        } else if pageStatus.contains("正在保存") {
+                            status = prefix + pageStatus
+                        } else {
+                            status = prefix + "正在下载文件" + (progress.isEmpty ? "…" : " · \(progress)")
+                        }
                         documentSince = Date()
                     } else if let since = documentSince, Date().timeIntervalSince(since) > 90,
                               !pageStatus.contains("正在下载"), !pageStatus.contains("正在保存") {
