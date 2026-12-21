@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.28",
+          "buildVersion": "41",
+          "date": "2026-12-21T13:50:32Z",
+          "localizedDescription": "Telegram 文件后台直下换触发思路（v1.4.27 诊断：气泡定位正确、菜单始终未开、图标点击无反应）：\n\n- 先试 WebK 内部管理器直达下载（rootScope.managers 的消息/下载管理器），绕开气泡点击；探不到自动换下一条路径，每步结果记进诊断轨迹。\n- 长按按住时间延长：旧版 900ms 就松手，可能把刚打开的菜单关掉、轮询永远看不到；现在按住 6 秒并补 contextmenu 事件。\n- 菜单开不了时逐个点击文件行子元素（下载图标/图标/文件名/大小/整行，像下载的 beside 按钮），完整指针+触摸序列，每个等几轮看状态。\n- 修正文件行选取：气泡类名也带 document，旧版选中的是气泡本身；现在优先内层文件行。\n- 失败诊断缩短：阶段/轮次 + 尝试轨迹 + 大小 + 菜单，不再刷类名满屏。\n- 断点续传、相册勾选、灵动岛、后台保活、直链文件名支持行为不变。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.28/Cloudn-v1.4.28.ipa",
+          "size": 9311797,
+          "sha256": "67221990fa25e0024d9a35081c2ef561cc7fb090f7c2147ba9a0d6c8cf04a6c0",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.27",
           "buildVersion": "40",
           "date": "2026-12-21T12:56:43Z",
