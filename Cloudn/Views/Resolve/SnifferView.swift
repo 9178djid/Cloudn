@@ -1259,8 +1259,10 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         let ns = text as NSString
         // 已下/总：斜杠两侧都要是数值，右侧必须带单位，左侧可继承
         let pairPattern = #"([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|MB|GB|TB)?\s*/\s*([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|MB|GB|TB)"#
+        // 两对进度粘连时取最后一对（当前值）：气泡子元素 textContent
+        // 无分隔拼接会出现 287.8/287.8 MB0 B/287.8 MB（v1.4.26 实测）
         if let regex = try? NSRegularExpression(pattern: pairPattern, options: .caseInsensitive),
-           let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+           let match = regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).last,
            let receivedValue = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: ".")),
            let totalValue = Double(ns.substring(with: match.range(at: 3)).replacingOccurrences(of: ",", with: ".")) {
             let totalUnit = ns.substring(with: match.range(at: 4))
@@ -2520,6 +2522,15 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       // 这里监听文件行点击，跟着气泡的 downloading 类和字节进度文本
       // 报状态；观察有界，下载结束或 30 分钟自动停。
       var docWatch = null;
+      // 气泡大小文本：innerText 带布局分隔，textContent 会把子元素
+      // 两段进度粘连（287.8/287.8 MB0 B/287.8 MB）；粘连时取最后一对
+      function cleanSizeText(el){
+        var t = ((el && (el.innerText || el.textContent)) || '')
+          .replace(/\s+/g, ' ').trim().slice(0, 80);
+        var pairs = t.match(/[0-9]+(?:[.,][0-9]+)?\s*(?:B|KB|MB|GB|TB)?\s*\/\s*[0-9]+(?:[.,][0-9]+)?\s*(?:B|KB|MB|GB|TB)/gi);
+        if (pairs && pairs.length > 1) return pairs[pairs.length - 1];
+        return t.slice(0, 60);
+      }
       document.addEventListener('click', function(e){
         try {
           // 只跟真人点击：后台直下的合成点击（长按菜单/文件行图标）也
@@ -2536,7 +2547,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           // 拉完 blob 落盘合并进这一条，不另建一条
           var sizeEl0 = doc.querySelector('.document-size');
           docPost({type: 'document-start', name: fileName,
-            sizeText: ((sizeEl0 && sizeEl0.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60)});
+            sizeText: cleanSizeText(sizeEl0)});
           var started = Date.now(), lastText = '', stoppedPolls = 0, sawDownloading = false;
           docWatch = setInterval(function(){
             // 虚拟列表会重渲染气泡：旧 doc 节点可能已被替换、类名冻结，
@@ -2555,7 +2566,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
               if (live) doc = live;
             }
             var sizeEl = live && live.querySelector('.document-size');
-            var text = ((sizeEl && sizeEl.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+            var text = cleanSizeText(sizeEl);
             var downloading = !!(live && live.classList && live.classList.contains('downloading'));
             var downloaded = !!(live && live.classList && live.classList.contains('downloaded'));
             if (downloading) { sawDownloading = true; stoppedPolls = 0; }
