@@ -667,17 +667,17 @@ final class TelegramBackgroundDownloader {
                     // 字节文本回报；拉完合并进这一条。名字来自枚举，大小
                     // 从进度文本解析（"12.3 MB / 287.8 MB"）。
                     let docName = nameByMid[mid] ?? ""
+                    let sizeText = detail.hasPrefix("document-progress:")
+                        ? String(detail.dropFirst("document-progress:".count))
+                        : detail.hasPrefix("document-cached:")
+                            ? String(detail.dropFirst("document-cached:".count)) : ""
                     if !docName.isEmpty, !docBegunMids.contains(mid) {
                         docBegunMids.insert(mid)
-                        let parsed = SnifferBrowser.parseByteText(
-                            detail.hasPrefix("document-progress:")
-                                ? String(detail.dropFirst("document-progress:".count)) : "")
-                        browser.beginTelegramDocument(name: docName, size: parsed.total)
+                        browser.beginTelegramDocument(
+                            name: docName, size: SnifferBrowser.parseByteText(sizeText).total)
                     }
                     if !docName.isEmpty {
-                        let parsed = SnifferBrowser.parseByteText(
-                            detail.hasPrefix("document-progress:")
-                                ? String(detail.dropFirst("document-progress:".count)) : "")
+                        let parsed = SnifferBrowser.parseByteText(sizeText)
                         if parsed.received > 0 || parsed.total > 0 {
                             browser.updateTelegramDocument(received: parsed.received, total: parsed.total)
                         }
@@ -691,7 +691,16 @@ final class TelegramBackgroundDownloader {
                     // document-waiting 且页面也无下载状态满 90 秒，才判
                     // 没触发——文案分清没触发与限制保存，不再误报。
                     if documentSince == nil { documentSince = Date() }
-                    if detail.hasPrefix("document-progress:") {
+                    if detail.hasPrefix("document-cached:") {
+                        // 已缓存文件菜单保存已触发：气泡从不进 downloading、
+                        // 进度文本恒为总大小。进保存中宽限等 blob 回传
+                        // （回传字节会更新状态续命），不判没触发/中断
+                        browser.noteTelegramDocumentSaving()
+                        status = prefix + (pageStatus.contains("正在保存")
+                            ? pageStatus : "文件已缓存，正在保存…")
+                        documentSince = Date()
+                        lastActivity = Date()
+                    } else if detail.hasPrefix("document-progress:") {
                         let progress = String(detail.dropFirst("document-progress:".count))
                         let parsed = SnifferBrowser.parseByteText(progress)
                         if parsed.received > 0, parsed.total > 0,
@@ -1243,6 +1252,12 @@ final class TelegramBackgroundDownloader {
               }
               return out('downloading', 'document-waiting');
             }
+            // 菜单 Download 已点（stage 2）后气泡是 downloaded 且没在
+            // downloading：文件已在缓存里，WebK 直接走保存生成 blob
+            // 回传，从不进 downloading 类。明确回报缓存保存，Swift
+            // 进保存中宽限等回传，不等进度文本变化（恒为总大小）续命
+            if (docEl && docEl.classList && docEl.classList.contains('downloaded') && !isDownloading)
+              return out('downloading', 'document-cached:' + sizeText);
             if (isDownloading || sizeText) return out('downloading', 'document-progress:' + sizeText);
             return out('downloading', 'document-waiting');
           }

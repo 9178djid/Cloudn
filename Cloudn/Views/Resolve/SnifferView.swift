@@ -814,8 +814,12 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 } else if body["type"] as? String == "document-idle" {
                     // 点的是已缓存文件（气泡一开始就 downloaded、始终没
                     // 进入 downloading）：多半是打开预览、没有真下载，
-                    // 登记的占位任务静默移除，不标失败、不留满格记录
-                    if let id = discardTelegramDocumentID() {
+                    // 登记的占位任务静默移除，不标失败、不留满格记录。
+                    // 但已进保存中 / blob 正在回传的是真下载（缓存直接
+                    // 保存从不进 downloading），绝不能撤登记（v1.4.24
+                    // 缓存重下被判中断/撤记录的回归防线）
+                    if !telegramDocumentSaving, !telegramDocumentTransferActive,
+                       let id = discardTelegramDocumentID() {
                         onTelegramDocumentDiscard?(id)
                     }
                 } else if body["type"] as? String == "status" {
@@ -932,6 +936,20 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         telegramDocumentTotal > 0 && telegramDocumentReceived >= telegramDocumentTotal
     }
 
+    /// 当前文件已有 blob 分片在回传：缓存文件直接保存时气泡从不进
+    /// downloading、已下量也可能一直是 0（首报满格被闸掉），观察器
+    /// 判停/判 idle 前必须先过这一关，不能把真保存误杀（v1.4.24 回归）
+    private var telegramDocumentTransferActive: Bool {
+        telegramTransfers.values.contains { $0.name == telegramDocumentName }
+    }
+
+    /// 后台直下确认已触发保存（菜单 Download 点完、气泡是已缓存状态）：
+    /// 进保存中宽限等 blob 回传，不等 downloading 类出现
+    func noteTelegramDocumentSaving() {
+        guard telegramDocumentID != nil || telegramDocumentBeginTask != nil else { return }
+        markTelegramDocumentSaving()
+    }
+
     /// 进入保存中（明确信号：气泡 downloaded / blob 回传开始）：会话标记、
     /// 列表任务状态、宽限看门狗一起走。登记还没回来时等它回来补标，
     /// 不把已下量填满——保存进度由 blob 回传字节继续回报。
@@ -988,7 +1006,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// 失败——保存出错/页面关闭/换版本/新文件——不宽限，立即标）。
     func failTelegramDocument(_ message: String, force: Bool = false) {
         if !force, telegramDocumentID != nil || telegramDocumentBeginTask != nil,
-           telegramDocumentSaving || telegramDocumentFull {
+           telegramDocumentSaving || telegramDocumentFull || telegramDocumentTransferActive {
             // 真实进度拉满后观察结束：同样进保存中宽限（列表状态同步），
             // 等 blob 回传落盘；首报满格已被闸掉，不会误入这里
             markTelegramDocumentSaving()
@@ -2138,6 +2156,11 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       var docWatch = null;
       document.addEventListener('click', function(e){
         try {
+          // 只跟真人点击：后台直下的合成点击（长按菜单/文件行图标）也
+          // 会冒泡到这里，观察器在隐藏页里跟着判停，把缓存文件直接
+          // 保存（从不进 downloading）误判中断（v1.4.24 回归：失败
+          // 文案只出自这里）。后台有自己的轮询判定，不需要这个观察器
+          if (!e.isTrusted) return;
           var doc = e.target && e.target.closest ? e.target.closest('.document') : null;
           if (!doc || docWatch) return;
           var nameEl = doc.querySelector('.document-name');
@@ -2178,26 +2201,36 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             if (downloaded && sawDownloading) {
               // 本轮真拉过又拉完进入保存：通知原生宽限等 blob 回传
               // 落盘，不判中断。没见过 downloading 的 downloaded 是
-              // 上次下载留下的缓存状态（v1.4.23 刚开始就保存中满格），
-              // 不能当本轮已拉完，继续观察等它真进入 downloading
+              // 已缓存文件：真人点击已触发保存（blob 回传由原生侧
+              // 确认），也可能只是打开预览，下面分开判，不直接当
+              // 本轮已拉完填满进度（v1.4.23 满格保存中）
               clearInterval(docWatch);
               docWatch = null;
               status(fileName + ' 已拉取完成，正在保存…');
               docPost({type: 'document-stopped', downloaded: true});
               return;
             }
-            if (downloaded && !sawDownloading && Date.now() - started > 15000) {
-              // 点的是已缓存文件且始终没开始拉取：多半打开预览，
-              // 撤掉占位登记，不标失败、不留满格记录
-              clearInterval(docWatch);
-              docWatch = null;
-              docPost({type: 'document-idle'});
+            if (!sawDownloading) {
+              // 从没进过 downloading：已缓存直接保存（blob 回传可能
+              // 要几十秒才开始）、打开预览、或点击没触发下载，三种
+              // 气泡长得一样，不能 15~20 秒就判中断/idle 撤登记
+              // （v1.4.24 缓存重下误判中断）。打开了查看器的是预览，
+              // 立即撤占位；其余给 90 秒宽限等 blob 回传，原生侧
+              // 若已在回传/保存中会忽略这次 idle 不撤真任务
+              var viewerOpen = !!document.querySelector('.media-viewer-whole, #MediaViewer');
+              if ((viewerOpen && Date.now() - started > 3000) ||
+                  Date.now() - started > 90000) {
+                clearInterval(docWatch);
+                docWatch = null;
+                docPost({type: 'document-idle'});
+              }
               return;
             }
             if (!downloading && Date.now() - started > 5000) {
-              // downloading 类消失可能是拉满瞬间 downloaded 还没挂上、
-              // 或节点重渲染：连续 15 秒都没回来才判中断，期间原生侧
-              // 若已拉满/保存中还会再宽限（v1.4.22 误标失败）
+              // 真拉过又停了：downloading 类消失可能是拉满瞬间
+              // downloaded 还没挂上、或节点重渲染，连续 15 秒都没
+              // 回来才判中断，期间原生侧若已拉满/保存中/回传中
+              // 还会再宽限（v1.4.22 误标失败）
               stoppedPolls++;
               if (stoppedPolls >= 15 || Date.now() - started > 1800000) {
                 clearInterval(docWatch);
