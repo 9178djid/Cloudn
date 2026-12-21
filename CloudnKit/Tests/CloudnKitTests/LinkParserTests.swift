@@ -79,6 +79,14 @@ final class LinkParserTests: XCTestCase {
         XCTAssertNil(FileNames.sanitizeRelativePath("../x"))
         XCTAssertEqual(FileNames.sanitizeRelativePath("dir/sub/f?.txt"), "dir/sub/f_.txt")
         XCTAssertEqual(ByteFormat.parseDisplay("1.5 M"), 1_572_864)
+        let hinted = FileNames.directLink("https://car-er.kuwo.cn/x/F000xxx.flac#filename=%E5%91%A8%E6%9D%B0%E4%BC%A6%20-%20%E6%99%B4%E5%A4%A9.flac")
+        XCTAssertEqual(hinted.url, "https://car-er.kuwo.cn/x/F000xxx.flac")
+        XCTAssertEqual(hinted.fileName, "周杰伦 - 晴天.flac")
+        let plain = FileNames.directLink("https://example.com/a.zip")
+        XCTAssertEqual(plain.url, "https://example.com/a.zip")
+        XCTAssertNil(plain.fileName)
+        let evil = FileNames.directLink("https://example.com/a.zip#filename=..%2F..%2Fevil.zip")
+        XCTAssertEqual(evil.fileName, "_.._evil.zip")
     }
 
     func testJSON() {

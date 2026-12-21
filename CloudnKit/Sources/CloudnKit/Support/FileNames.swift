@@ -37,6 +37,19 @@ public enum FileNames {
         return cleaned.joined(separator: "/")
     }
 
+    /// 直链尾巴上的文件名提示：`https://…/F000xxx.flac#filename=<urlencode 的歌手 - 歌名.flac>`
+    /// 有提示时返回 (摘掉尾巴的直链, 清洗后的文件名)；没有提示原样返回、文件名为 nil。
+    /// 尾巴不发给服务器，不影响带签名的直链；酷我这类乱码文件名的直链靠它命名。
+    public static func directLink(_ urlString: String) -> (url: String, fileName: String?) {
+        guard let hash = urlString.lastIndex(of: "#") else { return (urlString, nil) }
+        let fragment = urlString[urlString.index(after: hash)...]
+        guard fragment.hasPrefix("filename=") else { return (urlString, nil) }
+        let raw = fragment.dropFirst("filename=".count).split(separator: "&", maxSplits: 1).first.map(String.init) ?? ""
+        let decoded = raw.removingPercentEncoding ?? raw
+        let name = sanitize(decoded)
+        return (String(urlString[..<hash]), name.isEmpty ? nil : name)
+    }
+
     public static func fileExtension(_ name: String) -> String {
         (name as NSString).pathExtension.lowercased()
     }

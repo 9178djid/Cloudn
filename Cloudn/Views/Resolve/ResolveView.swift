@@ -894,12 +894,14 @@ struct ResolveView: View {
     }
 
     private func enqueueDirect(_ url: String) {
-        let name = URL(string: url).map { u -> String in
+        // 直链尾巴带 #filename= 时用它命名（酷我乱码文件名靠这个），下载前摘掉尾巴
+        let (cleanURL, hintedName) = FileNames.directLink(url)
+        let name = hintedName ?? URL(string: cleanURL).map { u -> String in
             let last = u.lastPathComponent.removingPercentEncoding ?? u.lastPathComponent
             return last.isEmpty || last == "/" ? (u.host ?? "download") : last
         } ?? "download"
-        let kind: DownloadKind = url.lowercased().contains(".m3u8") ? .hls : .file
-        app.downloads.enqueue(DownloadRequest(url: url, headers: ["User-Agent": VideoHTTP.uaChrome],
+        let kind: DownloadKind = cleanURL.lowercased().contains(".m3u8") ? .hls : .file
+        app.downloads.enqueue(DownloadRequest(url: cleanURL, headers: ["User-Agent": VideoHTTP.uaChrome],
                                               fileName: kind == .hls ? (name as NSString).deletingPathExtension + ".mp4" : name,
                                               kind: kind, source: "直链"))
         app.show("已加入下载")
