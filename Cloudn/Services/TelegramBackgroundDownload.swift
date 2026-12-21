@@ -606,13 +606,23 @@ final class TelegramBackgroundDownloader {
                 awaitingFile = true
                 let pageStatus = browser.telegramStatus ?? ""
                 status = prefix + (pageStatus.hasPrefix("正在") ? pageStatus : "正在下载…")
-                if detail == "document" {
-                    // 文件消息点击后应立刻触发官方下载被 bridge 接住（状态变
-                    // 「正在下载」）；45 秒还没动静多半是限制保存点了没反应
+                if detail.hasPrefix("document") {
+                    // 文件下载先在页面内整包拉取（大 IPA 要拉几分钟），拉完
+                    // 才生成 blob 被 bridge 接住，期间 bridge 无状态。旧版
+                    // 45 秒没等到「正在下载」就误判未开始（无限制频道
+                    // 287MB 文件实测被误杀）。现在 autoStep 回报气泡字节
+                    // 进度（document-progress:<进度文本>），有进度就显示并
+                    // 续命（进度文本变化已更新 lastActivity）；只有一直
+                    // document-waiting 且页面也无下载状态满 90 秒，才判
+                    // 没触发——文案分清没触发与限制保存，不再误报。
                     if documentSince == nil { documentSince = Date() }
-                    if let since = documentSince, Date().timeIntervalSince(since) > 45,
-                       !pageStatus.contains("正在下载"), !pageStatus.contains("正在保存") {
-                        itemFailed("文件未开始下载（可能限制保存，请打开页面手动试）")
+                    if detail.hasPrefix("document-progress:") {
+                        let progress = String(detail.dropFirst("document-progress:".count))
+                        status = prefix + "正在下载文件" + (progress.isEmpty ? "…" : " · \(progress)")
+                        documentSince = Date()
+                    } else if let since = documentSince, Date().timeIntervalSince(since) > 90,
+                              !pageStatus.contains("正在下载"), !pageStatus.contains("正在保存") {
+                        itemFailed("文件下载没有开始（页面里没触发到下载，请打开页面手动点文件）")
                         break
                     }
                 } else {
@@ -942,9 +952,42 @@ final class TelegramBackgroundDownloader {
           if (!S || S.gen !== gen) {
             S = window.__cloudnAuto = {gen: gen, clicks: 0, lastClick: 0, triggered: false,
               viewerTriggered: false, docClicked: false, downloadState: '',
-              locatingSince: 0, lastIm: 0};
+              locatingSince: 0, lastIm: 0, docStage: 0, docPolls: 0};
           }
           function out(state, detail){ return JSON.stringify({state: state, detail: detail || ''}); }
+          // iPhone 上消息菜单靠长按打开（touchstart 后保持约 400ms），
+          // 合成 contextmenu 事件在 Apple 触摸设备上被忽略。模拟长按：
+          // 只发 touchstart 不发 touchend（提前 touchend 会取消计时），
+          // 菜单打开后再补 touchend。
+          function longPress(el){
+            try {
+              var r = el.getBoundingClientRect();
+              var x = r.left + r.width / 2, y = r.top + r.height / 2;
+              var touch = {identifier: 1, target: el, clientX: x, clientY: y, pageX: x, pageY: y};
+              var ev;
+              try {
+                ev = new TouchEvent('touchstart', {bubbles: true, cancelable: true,
+                  touches: [new Touch(touch)], targetTouches: [new Touch(touch)], changedTouches: [new Touch(touch)]});
+              } catch (e) {
+                ev = new Event('touchstart', {bubbles: true, cancelable: true});
+                ev.touches = [touch];
+              }
+              el.dispatchEvent(ev);
+              setTimeout(function(){
+                try {
+                  var end;
+                  try {
+                    end = new TouchEvent('touchend', {bubbles: true, cancelable: true,
+                      touches: [], targetTouches: [], changedTouches: [new Touch(touch)]});
+                  } catch (e) {
+                    end = new Event('touchend', {bubbles: true, cancelable: true});
+                    end.touches = [];
+                  }
+                  el.dispatchEvent(end);
+                } catch (e) {}
+              }, 900);
+            } catch (e) {}
+          }
           var text = (document.body && document.body.innerText) || '';
           var chatUI = !!document.querySelector('#chatlist-container, .chatlist, #MiddleColumn, .ChatList');
           var loginForm = /Sign in to Telegram|登录 Telegram|Log in by QR|扫描二维码登录/.test(text);
@@ -1038,7 +1081,76 @@ final class TelegramBackgroundDownloader {
             S.triggered = false;
             return out('error', 'no-download-path');
           }
-          if (S.docClicked) return out('downloading', 'document');
+          if (S.docClicked) {
+            // 文件下载进行中：WebK 移动 Safari 路径是先把整包拉进页面内存
+            // （287MB 的 IPA 要拉很久），拉完才生成 blob 保存，期间 bridge
+            // 没有任何状态。旧版 45 秒没等到「正在下载」就误判未开始并
+            // 拆掉 webview（无限制频道实测）。改为读气泡自己的进度：
+            // .document.downloading 类 + .document-size 的字节进度文本，
+            // 有进度就回报给 Swift 续命，没进度才走超时判定。
+            S.docPolls++;
+            var localMid2 = String(4294967296 + Number(mid));
+            var bubble = document.querySelector(
+              '[data-mid="' + mid + '"], [data-mid="' + localMid2 + '"], [data-message-id="' + mid + '"]');
+            var docEl = bubble && (bubble.matches && bubble.matches('.document') ? bubble :
+              bubble.querySelector('.document, .media-document, .File'));
+            var sizeText = '';
+            if (docEl) {
+              var sizeEl = docEl.querySelector('.document-size, .file-size');
+              sizeText = ((sizeEl && sizeEl.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+            }
+            var isDownloading = !!(docEl && docEl.classList && docEl.classList.contains('downloading'));
+            if (S.docStage === 1) {
+              // 等右键菜单出现并点 Download：菜单项直达 downloadToDisc
+              // 保存路径。直接合成点击文件行会被 WebK 判 isTrusted=false，
+              // 只下载到缓存不保存（tweb document.ts 的 save 判定），
+              // 这是文件下不进列表的根因，菜单路径没有这个检查。
+              var items = document.querySelectorAll('.btn-menu-item, .menu-item, [class*="btn-menu-item"]');
+              for (var mi = 0; mi < items.length; mi++) {
+                var label = (items[mi].textContent || '').replace(/\s+/g, ' ').trim();
+                if (/^(Download|下载)(\s|$|…|\.)/.test(label) &&
+                    !(items[mi].classList && items[mi].classList.contains('disabled'))) {
+                  items[mi].click();
+                  S.docStage = 2;
+                  return out('downloading', 'document-progress:' + (sizeText || '已触发'));
+                }
+              }
+              if (isDownloading) { S.docStage = 2; return out('downloading', 'document-progress:' + sizeText); }
+              if (items.length > 0 && S.docPolls > 3) {
+                // 菜单开了但没有 Download 项（限制保存等）：关菜单，
+                // 退回点文件行先拉到缓存，拉完再开菜单保存
+                try {
+                  document.dispatchEvent(new KeyboardEvent('keydown',
+                    {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true}));
+                } catch (e) {}
+                S.docStage = 3;
+                S.docPolls = 0;
+                return out('downloading', 'document-waiting');
+              }
+              if (S.docPolls > 6) { S.docStage = 3; S.docPolls = 0; }
+              return out('downloading', 'document-waiting');
+            }
+            if (S.docStage === 3) {
+              // 退回路径：点文件行下载图标把文件拉进缓存
+              if (docEl && !isDownloading && S.docPolls === 1) {
+                var icon = docEl.querySelector('.document-download, .document-ico, .preloader') || docEl;
+                ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function(type){
+                  try { icon.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window})); } catch (e) {}
+                });
+              }
+              if (isDownloading) return out('downloading', 'document-progress:' + sizeText);
+              if (docEl && docEl.classList && docEl.classList.contains('downloaded') && S.docPolls > 2) {
+                // 已拉到缓存：再开右键菜单点 Download 保存（走缓存秒存）
+                S.docStage = 1;
+                S.docPolls = 0;
+                if (bubble) longPress(bubble);
+                return out('downloading', 'document-progress:' + (sizeText || '已缓存'));
+              }
+              return out('downloading', 'document-waiting');
+            }
+            if (isDownloading || sizeText) return out('downloading', 'document-progress:' + sizeText);
+            return out('downloading', 'document-waiting');
+          }
           if (S.triggered) return out('downloading', panelText);
           // WebK 频道/超级群的 data-mid 是内部编码 localMid =
           // 4294967296(0x100000000) + 原始编号，只查原始编号永远找不到
@@ -1242,6 +1354,20 @@ final class TelegramBackgroundDownloader {
               return out('downloading', 'inline');
             }
           }
+          if (doc) {
+            // 文件消息不能直接合成点击文件行：WebK 用 e.isTrusted 区分
+            // 真人点击，合成点击只把文件下载到页面缓存、不保存落盘
+            // （tweb document.ts：save = !e || e.isTrusted）。改走消息
+            // 右键菜单的 Download 项，它直达 downloadToDisc 保存路径，
+            // 没有 isTrusted 检查；拉完生成 blob+a[download] 被 bridge
+            // 接住进下载列表。菜单没 Download 项时退回点文件行拉缓存。
+            S.docClicked = true;
+            S.docStage = 1;
+            S.docPolls = 0;
+            try { el.scrollIntoView({block: 'center'}); } catch (e) {}
+            longPress(el);
+            return out('downloading', 'document-waiting');
+          }
           if (Date.now() - S.lastClick < 3000) return out('opening');
           S.lastClick = Date.now();
           S.clicks++;
@@ -1251,12 +1377,6 @@ final class TelegramBackgroundDownloader {
               target.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}));
             } catch (e) {}
           });
-          if (doc) {
-            // 只点一次：重复点会反复触发官方下载；之后等 bridge 回传文件，
-            // 可预览的文件（PDF/视频文件）若打开查看器，上面查看器分支接手
-            S.docClicked = true;
-            return out('downloading', 'document');
-          }
           return out('opening');
         })()
         """#

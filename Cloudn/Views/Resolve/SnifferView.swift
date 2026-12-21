@@ -448,7 +448,7 @@ struct SnifferView: View {
 /// 浏览器状态 + WKWebView（页面脚本把发现的媒体地址发回来）
 @MainActor
 @Observable
-final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
     @ObservationIgnored let webView: WKWebView
     private(set) var medias: [SniffedMedia] = []
     private(set) var title = ""
@@ -497,6 +497,9 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     @ObservationIgnored private var telegramCacheHealAttempts = 0
     /// 正在经 JS bridge 回传的文件：编号 → 临时文件
     @ObservationIgnored private var telegramTransfers: [String: TelegramTransfer] = [:]
+    /// 原生 WKDownload 兜底接住的下载：JS bridge 没拦到的官方保存
+    /// （blob+a[download] 之外的路径）走这里落盘进下载列表
+    @ObservationIgnored private var nativeDownloads: [ObjectIdentifier: (url: URL, name: String)] = [:]
 
     var telegramHint: String {
         let message = telegramMessageID.map { "，正在定位消息 #\($0)（没定位到就在频道里找这条）" } ?? ""
@@ -1127,6 +1130,75 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         if !ignored && !committed { loadError = ns.localizedDescription }
     }
 
+    // MARK: 原生下载兜底（Telegram 模式）
+
+    /// 官方保存若没被 JS bridge 拦住（blob+a[download] 之外的路径，
+    /// 如 target=_blank 新窗口、Service Worker iframe 下载），WKWebView
+    /// 默认静默丢弃，用户看到「在网页里下载了」却进不了下载列表。
+    /// 这里把下载型导航转成 WKDownload 接住落盘。
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if telegramMode, navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if telegramMode, !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
+                  suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
+        let name = Self.sanitizedFileName(suggestedFilename)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudn-telegram", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent(UUID().uuidString + "-" + name)
+        nativeDownloads[ObjectIdentifier(download)] = (file, name)
+        telegramStatus = "正在保存 \(name)…"
+        completionHandler(file)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let entry = nativeDownloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        guard let onTelegramFile else {
+            try? FileManager.default.removeItem(at: entry.url)
+            telegramEvent("保存失败：下载列表未就绪，请重试", error: true)
+            return
+        }
+        let (file, name) = entry
+        Task { [weak self] in
+            do {
+                try await onTelegramFile(file, name)
+                self?.telegramEvent("\(name) 已存到下载", error: false)
+            } catch {
+                try? FileManager.default.removeItem(at: file)
+                self?.telegramEvent("保存失败：\(error.localizedDescription)", error: true)
+            }
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let entry = nativeDownloads.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: entry.url)
+            telegramEvent("保存失败：\(error.localizedDescription)", error: true)
+        }
+    }
+
     /// Telegram 模式注入脚本：先装落盘 bridge，再运行打包的 Telegram-Media-Downloader
     /// （Resources/tel_download.js，GPL-3.0，出处见文件头）。只在 telegram.org 域名生效。
     /// 脚本下载靠 blob 地址 + a[download] 点击，WKWebView 里不会自己存文件：
@@ -1599,6 +1671,37 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         } catch (e) {}
         return origOpen.apply(this, arguments);
       };
+      // 手动页点文件（IPA 等 document）：WebK 先把整包拉进页面内存，
+      // 拉完才生成 blob+a[download] 被上面的拦截接住落盘。拉取期间
+      // bridge 原来没有任何状态，用户以为点了没反应/在网页里下完了。
+      // 这里监听文件行点击，跟着气泡的 downloading 类和字节进度文本
+      // 报状态；观察有界，下载结束或 30 分钟自动停。
+      var docWatch = null;
+      document.addEventListener('click', function(e){
+        try {
+          var doc = e.target && e.target.closest ? e.target.closest('.document') : null;
+          if (!doc || docWatch) return;
+          var nameEl = doc.querySelector('.document-name');
+          var fileName = ((nameEl && nameEl.textContent) || '文件').replace(/\s+/g, ' ').trim().slice(0, 60);
+          status('正在下载 ' + fileName + '…');
+          var started = Date.now(), lastText = '';
+          docWatch = setInterval(function(){
+            var sizeEl = doc.querySelector('.document-size');
+            var text = ((sizeEl && sizeEl.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+            var downloading = doc.classList && doc.classList.contains('downloading');
+            var downloaded = doc.classList && doc.classList.contains('downloaded');
+            if (downloading && text && text !== lastText) {
+              lastText = text;
+              status('正在下载 ' + fileName + ' · ' + text);
+            }
+            if ((!downloading && Date.now() - started > 5000) || Date.now() - started > 1800000) {
+              clearInterval(docWatch);
+              docWatch = null;
+              if (downloaded) status(fileName + ' 已拉取完成，正在保存…');
+            }
+          }, 1000);
+        } catch (err) {}
+      }, true);
     })();
     """#
 
