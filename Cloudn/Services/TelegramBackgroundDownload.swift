@@ -133,7 +133,7 @@ final class TelegramBackgroundDownloader {
     }
 
     private var docDiagSuffix: String {
-        lastDocDiag.isEmpty ? "" : "（诊断：\(lastDocDiag.prefix(160))）"
+        lastDocDiag.isEmpty ? "" : "（诊断：\(lastDocDiag.prefix(120))）"
     }
 
     func start(url: String, downloads: DownloadStore, show: @escaping (String, Bool) -> Void) {
@@ -733,6 +733,11 @@ final class TelegramBackgroundDownloader {
                             status = prefix + "正在下载文件" + (progress.isEmpty ? "…" : " · \(progress)")
                         }
                         documentSince = Date()
+                    } else if detail.hasPrefix("document-trying") {
+                        // 页面内换触发路径（内部管理器/子元素点击，有界）：
+                        // 不按没开始误杀
+                        status = prefix + "正在触发文件下载…"
+                        documentSince = Date()
                     } else if detail.hasPrefix("document-menu-retry")
                                 || detail.hasPrefix("document-menu-nosave") {
                         // 菜单没开/无保存项、页面内正在换路径重试（有界）：
@@ -1102,7 +1107,8 @@ final class TelegramBackgroundDownloader {
             S = window.__cloudnAuto = {gen: gen, clicks: 0, lastClick: 0, triggered: false,
               viewerTriggered: false, docClicked: false, downloadState: '',
               locatingSince: 0, lastIm: 0, docStage: 0, docPolls: 0,
-              docMenuTries: 0, docIconTried: false, docStage2Polls: 0};
+              docMenuTries: 0, docIconTried: false, docStage2Polls: 0,
+              docTrail: [], docInternal: '', docClickIdx: 0, docClickPolls: 0, docClicksDone: false};
           }
           function out(state, detail){ return JSON.stringify({state: state, detail: detail || ''}); }
           // iPhone 上消息菜单靠长按打开（touchstart 后保持约 400ms），
@@ -1122,7 +1128,15 @@ final class TelegramBackgroundDownloader {
                 ev = new Event('touchstart', {bubbles: true, cancelable: true});
                 ev.touches = [touch];
               }
+              try {
+                el.dispatchEvent(new PointerEvent('pointerdown',
+                  {bubbles: true, cancelable: true, pointerType: 'touch', clientX: x, clientY: y}));
+              } catch (e) {}
               el.dispatchEvent(ev);
+              // touchend 不能太早补：菜单约长按 400ms 打开，900ms 就
+              // touchend 会被当成松手点在菜单外关掉它，1 秒一轮的轮询
+              // 永远看不到菜单（v1.4.27 诊断菜单[未开]）。按住 6 秒，
+              // 菜单项点中或阶段推进后松手也不影响已触发的保存
               setTimeout(function(){
                 try {
                   var end;
@@ -1135,7 +1149,7 @@ final class TelegramBackgroundDownloader {
                   }
                   el.dispatchEvent(end);
                 } catch (e) {}
-              }, 900);
+              }, 6000);
             } catch (e) {}
           }
           var text = (document.body && document.body.innerText) || '';
@@ -1242,8 +1256,11 @@ final class TelegramBackgroundDownloader {
             var localMid2 = String(4294967296 + Number(mid));
             var bubble = document.querySelector(
               '[data-mid="' + mid + '"], [data-mid="' + localMid2 + '"], [data-message-id="' + mid + '"]');
-            var docEl = bubble && (bubble.matches && bubble.matches('.document') ? bubble :
-              bubble.querySelector('.document, .media-document, .File'));
+            // 气泡类名本身也带 document（channel-post ... document），
+            // 先取内层文件行，取不到才用气泡本身（v1.4.27 诊断气泡/
+            // 文件行类名对上了，但 docEl 实际选的是气泡）
+            var docEl = bubble && (bubble.querySelector('.document, .media-document, .File') ||
+              (bubble.matches && bubble.matches('.document') ? bubble : null));
             if (!docEl && bubble && bubble.closest) {
               // 虚拟列表重渲染后 data-mid 节点可能是占位/相册条目，
               // 文件行在外层气泡里：向上找气泡再查，别拿 null 干等
@@ -1262,14 +1279,202 @@ final class TelegramBackgroundDownloader {
               if (pairs && pairs.length > 1) sizeText = pairs[pairs.length - 1];
             }
             function docDiag(menuLabels){
-              var bc = bubble ? String(bubble.className || '').slice(0, 60) : '无气泡';
-              var dc = docEl ? String(docEl.className || '').slice(0, 60) : '无文件行';
-              return '|阶段' + S.docStage + ' 轮' + S.docPolls +
-                ' 气泡[' + bc + '] 文件行[' + dc + '] 大小[' + sizeText + ']' +
-                (menuLabels ? ' 菜单[' + menuLabels + ']' : '');
+              // 诊断缩短：阶段/轮次 + 尝试轨迹 + 大小 + 菜单，不再刷类名满屏
+              var dc = docEl ? String(docEl.className || '') : '';
+              var ext = (dc.match(/ext-[a-z0-9]+/) || [''])[0];
+              return '|s' + S.docStage + ' r' + S.docPolls +
+                (ext ? ' ' + ext : '') + (dc.indexOf('with-thumb') >= 0 ? '+thumb' : '') +
+                ' 试[' + S.docTrail.join('>') + ']' +
+                ' 大小[' + sizeText + ']' +
+                (menuLabels ? ' 菜单[' + String(menuLabels).slice(0, 40) + ']' : '');
+            }
+            function trail(code){
+              if (S.docTrail[S.docTrail.length - 1] !== code) S.docTrail.push(code);
+              if (S.docTrail.length > 10) S.docTrail.shift();
+            }
+            function fullClick(el){
+              if (!el) return;
+              try { el.scrollIntoView({block: 'center'}); } catch (e) {}
+              var r = el.getBoundingClientRect ? el.getBoundingClientRect() : {left: 0, top: 0, width: 0, height: 0};
+              var x = r.left + r.width / 2, y = r.top + r.height / 2;
+              ['pointerdown', 'touchstart', 'mousedown', 'pointerup', 'touchend', 'mouseup', 'click']
+              .forEach(function(type){
+                try {
+                  var ev;
+                  if (type.indexOf('touch') === 0) {
+                    var touch = {identifier: 2, target: el, clientX: x, clientY: y, pageX: x, pageY: y};
+                    try {
+                      ev = new TouchEvent(type, {bubbles: true, cancelable: true,
+                        touches: type === 'touchend' ? [] : [new Touch(touch)],
+                        targetTouches: type === 'touchend' ? [] : [new Touch(touch)],
+                        changedTouches: [new Touch(touch)]});
+                    } catch (e) { ev = new Event(type, {bubbles: true, cancelable: true}); ev.touches = []; }
+                  } else if (type.indexOf('pointer') === 0) {
+                    ev = new PointerEvent(type, {bubbles: true, cancelable: true,
+                      pointerType: 'touch', clientX: x, clientY: y});
+                  } else {
+                    ev = new MouseEvent(type, {bubbles: true, cancelable: true, view: window,
+                      clientX: x, clientY: y});
+                  }
+                  el.dispatchEvent(ev);
+                } catch (e) {}
+              });
+              try { el.click(); } catch (e) {}
             }
             var isDownloading = !!(docEl && docEl.classList && docEl.classList.contains('downloading'));
             var isDownloaded = !!(docEl && docEl.classList && docEl.classList.contains('downloaded'));
+
+            if (S.docStage === 5) {
+              // 先绕开气泡点击：试 WebK 内部管理器直达下载。tweb 把
+              // rootScope 等类绑在全局（README 调试说明），管理器在
+              // rootScope.managers；脚本（tel_download.js）只处理查看器
+              // 图片/视频，document 没有入口、DOM 里也没有 stream 地址
+              // （要 doc id/accessHash/fileReference，只在内部状态里）。
+              // 拿到消息的 media.document 后调 appDownloadManager 的
+              // 保存入口，生成 blob/stream 被 bridge 接住进列表。
+              // 每步结果记轨迹，真机一次说清内部路径通不通。
+              if (!S.docInternal) {
+                S.docInternal = 'probing';
+                (async function(){
+                  try {
+                    var managers = (window.rootScope && window.rootScope.managers) ||
+                      window.managers || null;
+                    var dl = (managers && managers.appDownloadManager) ||
+                      window.appDownloadManager || null;
+                    var mm = (managers && managers.appMessagesManager) ||
+                      window.appMessagesManager || null;
+                    trail('int:' + (window.rootScope ? 'root' : '-') +
+                      (managers ? '+mgr' : '') + (dl ? '+dl' : '') + (mm ? '+mm' : ''));
+                    if (!dl || !mm) { S.docInternal = 'nomgr'; return; }
+                    var peerEl = bubble && bubble.closest ?
+                      bubble.closest('[data-peer-id]') : null;
+                    var peerId = peerEl && peerEl.getAttribute('data-peer-id');
+                    if (!peerId) {
+                      var hm = /#(-?\d+)/.exec(location.hash || '');
+                      if (hm) peerId = hm[1];
+                    }
+                    trail('peer:' + (peerId || '无'));
+                    if (!peerId) { S.docInternal = 'nopeer'; return; }
+                    var peerNum = Number(peerId);
+                    var message = null;
+                    var peerTries = [peerNum, -peerNum];
+                    var midTries = [Number(localMid2), Number(mid)];
+                    for (var pi = 0; pi < peerTries.length && !message; pi++) {
+                      for (var mi2 = 0; mi2 < midTries.length && !message; mi2++) {
+                        try {
+                          var got = mm.getMessageByPeer(peerTries[pi], midTries[mi2]);
+                          if (got && typeof got.then === 'function') got = await got;
+                          if (got && got.media) message = got;
+                        } catch (e) {}
+                      }
+                    }
+                    if (!message) { trail('msg:无'); S.docInternal = 'nomsg'; return; }
+                    var media = message.media;
+                    var doc = media.document || media;
+                    trail('msg:有 media:' + String(media._ || media.type || '?').slice(0, 16));
+                    if (!doc || !(doc.id || doc.file_name || doc.mime_type)) {
+                      S.docInternal = 'nomedia'; return;
+                    }
+                    var calls = [
+                      ['downloadToDisc', {media: doc}],
+                      ['downloadToDisc', doc],
+                      ['downloadMedia', {media: doc}],
+                      ['download', {media: doc}]
+                    ];
+                    for (var ci = 0; ci < calls.length; ci++) {
+                      var fn = dl[calls[ci][0]];
+                      if (typeof fn !== 'function') continue;
+                      try {
+                        var res = fn.call(dl, calls[ci][1]);
+                        if (res && typeof res.catch === 'function') {
+                          res.catch(function(e){
+                            trail('call-err:' + String(e && e.message || e).slice(0, 24));
+                          });
+                        }
+                        trail('call:' + calls[ci][0]);
+                        S.docInternal = 'called';
+                        return;
+                      } catch (e) {
+                        trail('call-err:' + calls[ci][0]);
+                      }
+                    }
+                    S.docInternal = 'nocall';
+                  } catch (e) {
+                    trail('int-err:' + String(e && e.message || e).slice(0, 24));
+                    S.docInternal = 'error';
+                  }
+                })();
+              }
+              if (isDownloading) { S.docStage = 2; S.docStage2Polls = 0; return out('downloading', 'document-progress:' + sizeText + docDiag('')); }
+              if (isDownloaded && S.docInternal === 'called') {
+                S.docStage = 2; S.docStage2Polls = 0;
+                return out('downloading', 'document-cached:' + sizeText + docDiag(''));
+              }
+              // 内部调用已发出就多等几轮看气泡/回传；探不到就立刻换菜单路径
+              var waitLimit = S.docInternal === 'called' ? 12 : 4;
+              // 探测本身挂住（getMessageByPeer 永不返回）也不能无限等：
+              // 15 轮强制换菜单路径，迟到回调只改 docInternal 不再推进
+              if ((S.docInternal !== 'probing' && S.docPolls > waitLimit) ||
+                  S.docPolls > 15) {
+                S.docStage = 1;
+                S.docPolls = 0;
+                S.docMenuTries = 0;
+                if (bubble) {
+                  longPress(bubble);
+                  try {
+                    bubble.dispatchEvent(new MouseEvent('contextmenu',
+                      {bubbles: true, cancelable: true, view: window}));
+                  } catch (e) {}
+                }
+                trail('menu');
+                return out('downloading', 'document-menu-retry' + docDiag('未开'));
+              }
+              return out('downloading', 'document-trying' + docDiag(''));
+            }
+            if (S.docStage === 6) {
+              if (S.docClicksDone) return out('error', 'document-stuck' + docDiag(S.docMenuLabels || '未开'));
+              // 菜单也开不了：逐个子元素完整指针+触摸序列点击
+              // （document-with-thumb 点图标可能只是预览，文件名/大小/
+              // 整行/beside 按钮逐个试），每个等 6 轮看气泡状态变化，
+              // 尝试轨迹进诊断。beside 按钮多半是评论，只在像下载时点。
+              if (isDownloading) { S.docStage = 2; S.docStage2Polls = 0; return out('downloading', 'document-progress:' + sizeText + docDiag('')); }
+              if (isDownloaded) {
+                S.docStage = 2; S.docStage2Polls = 0;
+                return out('downloading', 'document-cached:' + sizeText + docDiag(''));
+              }
+              var beside = null;
+              var besideScope = bubble && bubble.parentElement ? bubble.parentElement : bubble;
+              if (besideScope) {
+                beside = besideScope.querySelector(
+                  '.bubble-beside-button, .beside-button, [class*="beside-button"]');
+              }
+              var besideLabel = beside ? String(
+                (beside.getAttribute && (beside.getAttribute('aria-label') || beside.getAttribute('title'))) ||
+                beside.className || '').slice(0, 24) : '';
+              var targets = [
+                ['dl', docEl && docEl.querySelector('.document-download')],
+                ['ico', docEl && docEl.querySelector('.document-ico')],
+                ['name', docEl && docEl.querySelector('.document-name')],
+                ['size', docEl && docEl.querySelector('.document-size')],
+                ['doc', docEl],
+                ['beside', beside && /download|下载|save|保存/i.test(besideLabel) ? beside : null]
+              ];
+              if (beside && S.docClickIdx === 0 && S.docClickPolls === 0) {
+                trail('beside:' + (besideLabel || '?'));
+              }
+              S.docClickPolls++;
+              if (S.docClickPolls === 1 || S.docClickPolls > 6) {
+                if (S.docClickPolls > 6) { S.docClickIdx++; S.docClickPolls = 1; }
+                while (S.docClickIdx < targets.length && !targets[S.docClickIdx][1]) S.docClickIdx++;
+                if (S.docClickIdx >= targets.length) {
+                  S.docClicksDone = true;
+                  return out('error', 'document-stuck' + docDiag(S.docMenuLabels || '未开'));
+                }
+                trail('click:' + targets[S.docClickIdx][0]);
+                fullClick(targets[S.docClickIdx][1]);
+              }
+              return out('downloading', 'document-trying' + docDiag(S.docMenuLabels || '未开'));
+            }
             if (S.docStage === 1) {
               // 等右键菜单出现并点 Download：菜单项直达 downloadToDisc
               // 保存路径。直接合成点击文件行会被 WebK 判 isTrusted=false，
@@ -1320,11 +1525,12 @@ final class TelegramBackgroundDownloader {
                 } catch (e) {}
                 S.docPolls = 0;
                 S.docMenuLabels = labels;
-                if (isDownloaded && !S.docIconTried) {
-                  S.docStage = 4;
-                  return out('downloading', 'document-menu-nosave:' + labels.slice(0, 120) + docDiag(labels));
+                trail('menu-nosave');
+                if (!S.docClicksDone) {
+                  S.docStage = 6; S.docClickIdx = 0; S.docClickPolls = 0;
+                  return out('downloading', 'document-menu-nosave:' + labels.slice(0, 60) + docDiag(labels));
                 }
-                if (isDownloaded) return out('error', 'document-menu-missing:' + labels.slice(0, 120) + docDiag(labels));
+                if (isDownloaded) return out('error', 'document-menu-missing:' + labels.slice(0, 60) + docDiag(labels));
                 S.docStage = 3;
                 return out('downloading', 'document-waiting');
               }
@@ -1334,7 +1540,9 @@ final class TelegramBackgroundDownloader {
                 S.docPolls = 0;
                 S.docMenuTries++;
                 if (S.docMenuTries > 3) {
-                  S.docStage = isDownloaded && !S.docIconTried ? 4 : 3;
+                  trail('menu-never');
+                  S.docStage = S.docClicksDone ? 3 : 6;
+                  S.docClickIdx = 0; S.docClickPolls = 0;
                   S.docPolls = 0;
                   return out('downloading', 'document-menu-retry' + docDiag(S.docMenuLabels || '未开'));
                 }
@@ -1395,6 +1603,10 @@ final class TelegramBackgroundDownloader {
               // 图标点了三轮气泡仍没进 downloading/downloaded：
               // 明确报卡住带诊断，不干等 Swift 90 秒泛化文案
               if (S.docPolls > 40) {
+                if (!S.docClicksDone) {
+                  S.docStage = 6; S.docClickIdx = 0; S.docClickPolls = 0; S.docPolls = 0;
+                  return out('downloading', 'document-trying' + docDiag(S.docMenuLabels || '未开'));
+                }
                 return out('error', 'document-stuck' + docDiag(S.docMenuLabels || '未开'));
               }
               return out('downloading', 'document-waiting' + docDiag(S.docMenuLabels || ''));
@@ -1592,9 +1804,8 @@ final class TelegramBackgroundDownloader {
           // 文件消息（IPA 等 document）：气泡里是文件行，点击触发官方下载
           // （bridge 拦截 stream 地址落盘），不进查看器。优先于缩略图，
           // 免得点到预览图只下一张图。
-          var doc = null;
-          if (el.matches && el.matches('.document, .media-document, .File')) doc = el;
-          else doc = el.querySelector('.document, .media-document, .File');
+          var doc = el.querySelector('.document, .media-document, .File');
+          if (!doc && el.matches && el.matches('.document, .media-document, .File')) doc = el;
           var selectors = ['.media-photo', '.media-video', '.media-document', '.document',
                            'video', 'img.thumbnail', '.MessageMedia'];
           var target = doc;
@@ -1625,11 +1836,12 @@ final class TelegramBackgroundDownloader {
             // 没有 isTrusted 检查；拉完生成 blob+a[download] 被 bridge
             // 接住进下载列表。菜单没 Download 项时退回点文件行拉缓存。
             S.docClicked = true;
-            S.docStage = 1;
+            // 先试内部管理器直达（stage5），探不到再长按开菜单（stage1），
+            // 菜单开不了逐个子元素点击（stage6）；轨迹全程进诊断
+            S.docStage = 5;
             S.docPolls = 0;
             try { el.scrollIntoView({block: 'center'}); } catch (e) {}
-            longPress(el);
-            return out('downloading', 'document-waiting');
+            return out('downloading', 'document-trying');
           }
           if (Date.now() - S.lastClick < 3000) return out('opening');
           S.lastClick = Date.now();
