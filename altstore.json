@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.20",
+          "buildVersion": "33",
+          "date": "2026-12-21T05:23:24Z",
+          "localizedDescription": "直链下载支持文件名尾巴：\n\n- 粘贴的直链尾巴带 `#filename=<文件名>` 时，下载文件就用这个名字命名，下载前尾巴会被摘掉，不发给服务器，不影响带签名的直链。\n- 解决酷我等直链文件名是 `F000xxx.flac` 乱码、下下来不知道是哪首歌的问题；Pythonista 音乐脚本给出的直链已带歌手 - 歌名尾巴。\n- 没有尾巴的普通直链命名方式不变。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.20/Cloudn-v1.4.20.ipa",
+          "size": 9226957,
+          "sha256": "9ad11808371c05d346f583878509808e82a32717179de53a2c1049a8eb465d6c",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.19",
           "buildVersion": "32",
           "date": "2026-12-19T01:33:13Z",
