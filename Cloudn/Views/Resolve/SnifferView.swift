@@ -468,6 +468,162 @@ struct SnifferView: View {
     }
 }
 
+/// Telegram stream 分段下载的断点续传存储（借鉴 tdl-next 的 chunk
+/// bitmap 思路，只借设计）：已下分段 bitmap + .part 文件持久化在
+/// Application Support，中断/失败/取消保留、重试只补缺段；完成清理，
+/// 用户删任务时清（DownloadStore.remove），另有保留策略兜底：
+/// 超过 7 天没更新的删，续传文件总占用超 2GB 时按最旧先删。
+/// 文件标识 = 文件名 + 总大小 + 段大小（stream 地址带 fileReference
+/// 会轮换，不能当标识；同名同大小的不同文件极罕见，校验三者一致
+/// 才续，任一对不上当新文件从头下）。
+enum TelegramResumeStore {
+    struct Entry: Codable {
+        var name: String
+        var total: Int64
+        var part: Int64
+        /// 每段一位：true = 该段已完整写进 .part 文件
+        var bitmap: [Bool]
+        var updatedAt: Date
+        var segmentCount: Int { bitmap.count }
+        func segmentLength(_ index: Int) -> Int64 {
+            min(part, total - Int64(index) * part)
+        }
+        var doneBytes: Int64 {
+            bitmap.enumerated().reduce(0) { $0 + ($1.element ? segmentLength($1.offset) : 0) }
+        }
+        var isComplete: Bool { !bitmap.isEmpty && bitmap.allSatisfy { $0 } }
+    }
+
+    private static var directory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("cloudn-telegram-resume", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// 文件名不可信且可能很长：双路 FNV-1a 哈希做键（不同种子，
+    /// 碰撞概率可忽略），元数据里再校验原名/总大小/段大小
+    private static func key(name: String, total: Int64, part: Int64) -> String {
+        var hashA: UInt64 = 0xcbf29ce484222325
+        var hashB: UInt64 = 0x84222325cbf29ce4
+        for byte in "\(name)|\(total)|\(part)".utf8 {
+            hashA ^= UInt64(byte)
+            hashA = hashA &* 0x100000001b3
+            hashB = (hashB ^ UInt64(byte)) &* 0x100000001b3
+            hashB ^= hashB >> 29
+        }
+        return String(hashA, radix: 16) + "-" + String(hashB, radix: 16)
+    }
+
+    private static func metaURL(_ key: String) -> URL {
+        directory.appendingPathComponent(key + ".json")
+    }
+
+    private static func partURL(_ key: String) -> URL {
+        directory.appendingPathComponent(key + ".part")
+    }
+
+    /// 查已有续传：校验文件名/总大小/段大小/段数与 .part 文件都在，
+    /// 任一对不上就清掉当新文件。顺带执行保留策略清理。
+    static func load(name: String, total: Int64, part: Int64) -> Entry? {
+        prune(except: key(name: name, total: total, part: part))
+        guard total > 0, part > 0 else { return nil }
+        let k = key(name: name, total: total, part: part)
+        guard let data = try? Data(contentsOf: metaURL(k)),
+              let entry = try? JSONDecoder().decode(Entry.self, from: data),
+              entry.name == name, entry.total == total, entry.part == part,
+              entry.bitmap.count == Int((total + part - 1) / part),
+              FileManager.default.fileExists(atPath: partURL(k).path)
+        else {
+            clear(key: k)
+            return nil
+        }
+        return entry
+    }
+
+    /// 开一轮续传传输：有旧记录就复用 .part 文件与 bitmap，
+    /// 没有就新建空 bitmap。返回条目与 .part 文件地址。
+    static func begin(name: String, total: Int64, part: Int64) -> (entry: Entry, file: URL)? {
+        guard total > 0, part > 0 else { return nil }
+        let k = key(name: name, total: total, part: part)
+        if let entry = load(name: name, total: total, part: part) {
+            return (entry, partURL(k))
+        }
+        let count = Int((total + part - 1) / part)
+        let entry = Entry(name: name, total: total, part: part,
+                          bitmap: [Bool](repeating: false, count: count), updatedAt: Date())
+        let file = partURL(k)
+        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { return nil }
+        save(entry)
+        return (entry, file)
+    }
+
+    static func save(_ entry: Entry) {
+        var entry = entry
+        entry.updatedAt = Date()
+        let k = key(name: entry.name, total: entry.total, part: entry.part)
+        if let data = try? JSONEncoder().encode(entry) {
+            try? data.write(to: metaURL(k), options: .atomic)
+        }
+    }
+
+    /// 完成/删任务时清：元数据与 .part 一起删（完成时 .part 已被
+    /// 移入下载目录，删不到也不报错）
+    static func clear(name: String, total: Int64, part: Int64) {
+        clear(key: key(name: name, total: total, part: part))
+    }
+
+    /// 只知道文件名时清（删任务：列表记录里没有段大小，总大小可能为 0）：
+    /// 扫元数据按原名匹配删除
+    static func clear(name: String) {
+        for (k, entry) in allEntries() where entry.name == name {
+            clear(key: k)
+        }
+    }
+
+    private static func clear(key k: String) {
+        try? FileManager.default.removeItem(at: metaURL(k))
+        try? FileManager.default.removeItem(at: partURL(k))
+    }
+
+    private static func allEntries() -> [(key: String, entry: Entry)] {
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == "json" }.compactMap { url in
+            guard let data = try? Data(contentsOf: url),
+                  let entry = try? JSONDecoder().decode(Entry.self, from: data)
+            else { return nil }
+            return (url.deletingPathExtension().lastPathComponent, entry)
+        }
+    }
+
+    /// 保留策略：7 天没更新的删；.part 总占用超 2GB 按最旧先删。
+    /// except 是本轮要用的那条，不参与清理。
+    private static func prune(except keep: String) {
+        let entries = allEntries().sorted { $0.entry.updatedAt < $1.entry.updatedAt }
+        let cutoff = Date().addingTimeInterval(-7 * 24 * 3600)
+        var totalBytes: Int64 = 0
+        var alive: [(key: String, entry: Entry, bytes: Int64)] = []
+        for (k, entry) in entries {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: partURL(k).path)
+            let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            if k != keep, entry.updatedAt < cutoff {
+                clear(key: k)
+            } else {
+                totalBytes += bytes
+                alive.append((k, entry, bytes))
+            }
+        }
+        for item in alive where totalBytes > 2 * 1024 * 1024 * 1024 {
+            // 本轮的与近 1 小时还在写的（另一条并发下载）不删
+            if item.key == keep || item.entry.updatedAt > Date().addingTimeInterval(-3600) { continue }
+            clear(key: item.key)
+            totalBytes -= item.bytes
+        }
+    }
+}
+
 /// 浏览器状态 + WKWebView（页面脚本把发现的媒体地址发回来）
 @MainActor
 @Observable
@@ -587,6 +743,14 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         var handle: FileHandle?
         var received: Int64 = 0
         var nextSeq = 0
+        /// stream 分段续传（v1.4.26）：非空时 url 是续传 .part 文件，
+        /// 已下分段 bitmap 持久化在原生侧，中断/失败/取消保留，
+        /// 重试只补没下的段。resumedBytes 是开局已下量（进度含它、
+        /// 不倒退）；segmentBytes 跟踪本轮每段已写字节，写满一段
+        /// 才把 bitmap 那一位落盘（半段不算，下次重拉整段）
+        var resume: TelegramResumeStore.Entry?
+        var resumedBytes: Int64 = 0
+        var segmentBytes: [Int: Int64] = [:]
     }
 
     /// 页面里出现过的 MSE 轨道：SourceBuffer 编号 → MIME
@@ -728,7 +892,10 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         telegramBlankTask?.cancel()
         for transfer in telegramTransfers.values {
             try? transfer.handle?.close()
-            try? FileManager.default.removeItem(at: transfer.url)
+            // 续传 .part 保留（重试补缺段），只删 blob 整包临时文件
+            if transfer.resume == nil {
+                try? FileManager.default.removeItem(at: transfer.url)
+            }
         }
         telegramTransfers = [:]
         failTelegramDocument("下载已中断（切换了网页版版本），请重新点文件下载", force: true)
@@ -776,6 +943,22 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 } else if body["type"] as? String == "locate" {
                     // 消息定位结果只更新底部状态条，不弹 toast 打扰
                     telegramStatus = body["message"] as? String
+                } else if body["type"] as? String == "resume-query" {
+                    // stream 分段续传：JS 探到总大小后问已下分段 bitmap，
+                    // 原生经 evaluateJavaScript 回调（消息通道是单向的）。
+                    // 查不到/校验不过回空串，JS 当新文件从头下
+                    let queryID = (body["queryId"] as? String ?? "")
+                        .filter { $0.isLetter || $0.isNumber }
+                    let name = Self.sanitizedFileName(body["name"] as? String ?? "")
+                    let total = (body["total"] as? NSNumber)?.int64Value ?? 0
+                    let part = (body["part"] as? NSNumber)?.int64Value ?? 0
+                    var bits = ""
+                    if let entry = TelegramResumeStore.load(name: name, total: total, part: part) {
+                        bits = entry.bitmap.map { $0 ? "1" : "0" }.joined()
+                    }
+                    webView.evaluateJavaScript(
+                        "window.__cloudnResumeReply && window.__cloudnResumeReply('\(queryID)','\(bits)')",
+                        completionHandler: nil)
                 } else if body["type"] as? String == "document-start" {
                     // 手动页点文件 / stream 保存开始：先在下载列表登记进行中任务
                     let name = Self.sanitizedFileName(body["name"] as? String ?? "")
@@ -1113,15 +1296,28 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         case "start":
             let name = Self.sanitizedFileName(body["name"] as? String ?? "")
             let size = (body["size"] as? NSNumber)?.int64Value ?? 0
-            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudn-telegram", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let file = dir.appendingPathComponent(UUID().uuidString + "-" + name)
-            guard FileManager.default.createFile(atPath: file.path, contents: nil),
-                  let handle = try? FileHandle(forWritingTo: file) else {
-                telegramEvent("保存失败：无法创建临时文件", error: true)
-                return
+            // stream 分段续传：JS 带 resume+part 时复用续传 .part 文件与
+            // bitmap（已下段不重拉）；其余（blob 整包）照旧临时文件
+            let part = (body["part"] as? NSNumber)?.int64Value ?? 0
+            if (body["resume"] as? NSNumber)?.boolValue == true, size > 0, part > 0,
+               let begun = TelegramResumeStore.begin(name: name, total: size, part: part),
+               let handle = try? FileHandle(forWritingTo: begun.file) {
+                var transfer = TelegramTransfer(url: begun.file, name: name,
+                                                expectedSize: size, handle: handle)
+                transfer.resume = begun.entry
+                transfer.resumedBytes = begun.entry.doneBytes
+                telegramTransfers[id] = transfer
+            } else {
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudn-telegram", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let file = dir.appendingPathComponent(UUID().uuidString + "-" + name)
+                guard FileManager.default.createFile(atPath: file.path, contents: nil),
+                      let handle = try? FileHandle(forWritingTo: file) else {
+                    telegramEvent("保存失败：无法创建临时文件", error: true)
+                    return
+                }
+                telegramTransfers[id] = TelegramTransfer(url: file, name: name, expectedSize: size, handle: handle)
             }
-            telegramTransfers[id] = TelegramTransfer(url: file, name: name, expectedSize: size, handle: handle)
             // 文件消息的 blob 回传开始 = 保存中明确信号：列表进保存中、
             // 气泡观察结束不许再判中断。已下量不填满，保存进度由
             // data 分片字节继续回报（见下）
@@ -1155,37 +1351,65 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             }
             transfer.received += Int64(data.count)
             transfer.nextSeq += 1
+            // 续传 bitmap：本段字节写满才把那一位落盘（半段不算，
+            // 中断后整段重拉，不会把半段当完整段跳过）
+            if var entry = transfer.resume,
+               let offset = (body["offset"] as? NSNumber)?.int64Value, offset >= 0 {
+                let index = Int(offset / entry.part)
+                if entry.bitmap.indices.contains(index), !entry.bitmap[index] {
+                    transfer.segmentBytes[index, default: 0] += Int64(data.count)
+                    if transfer.segmentBytes[index, default: 0] >= entry.segmentLength(index) {
+                        entry.bitmap[index] = true
+                        transfer.resume = entry
+                        TelegramResumeStore.save(entry)
+                    }
+                }
+            }
             telegramTransfers[id] = transfer
             // 回传进度续命宽限看门狗的活动判定靠状态文案变化（后台轮询
-            // 据此更新 lastActivity），大文件分片回传不被无进度误杀
+            // 据此更新 lastActivity），大文件分片回传不被无进度误杀。
+            // 续传时进度含开局已下量，不倒退
             if transfer.expectedSize > 0 {
-                telegramStatus = "正在保存 \(transfer.name) · \(ByteFormat.string(transfer.received)) / \(ByteFormat.string(transfer.expectedSize))"
+                telegramStatus = "正在保存 \(transfer.name) · \(ByteFormat.string(transfer.resumedBytes + transfer.received)) / \(ByteFormat.string(transfer.expectedSize))"
             }
             // 保存进度同步列表任务（节流约 0.5 秒）：保存中显示真实
             // 回传字节，不再靠把已下量填满冒充拉完
             if telegramDocumentSaving, telegramDocumentName == transfer.name,
                Date().timeIntervalSince(telegramDocumentLastBridgeReport) > 0.5 {
                 telegramDocumentLastBridgeReport = Date()
-                updateTelegramDocument(received: transfer.received,
+                updateTelegramDocument(received: transfer.resumedBytes + transfer.received,
                                        total: transfer.expectedSize)
             }
         case "end":
             guard var transfer = telegramTransfers.removeValue(forKey: id) else { return }
             try? transfer.handle?.close()
             transfer.handle = nil
-            guard transfer.received > 0,
-                  transfer.expectedSize <= 0 || transfer.received == transfer.expectedSize else {
-                try? FileManager.default.removeItem(at: transfer.url)
-                telegramEvent("保存失败：文件不完整，请重试", error: true)
+            // 续传完整性看 bitmap 全满（本轮 received 只含新拉的段）；
+            // 不完整保留续传数据重试补段，不删 .part
+            let complete: Bool
+            if let entry = transfer.resume {
+                complete = entry.isComplete
+            } else {
+                complete = transfer.received > 0
+                    && (transfer.expectedSize <= 0 || transfer.received == transfer.expectedSize)
+            }
+            guard complete else {
+                if transfer.resume == nil {
+                    try? FileManager.default.removeItem(at: transfer.url)
+                }
+                telegramEvent("保存失败：文件不完整，已保留进度，重新下载可续传", error: true)
                 return
             }
             guard let onTelegramFile else {
-                try? FileManager.default.removeItem(at: transfer.url)
+                if transfer.resume == nil {
+                    try? FileManager.default.removeItem(at: transfer.url)
+                }
                 telegramEvent("保存失败：下载列表未就绪，请重试", error: true)
                 return
             }
             let file = transfer.url
             let name = transfer.name
+            let resumeEntry = transfer.resume
             Task { [weak self] in
                 // 文件消息已登记进行中任务时合并进那条，不另建一条；
                 // 名字对不上（媒体下载）不误合并，任务留给它自己的文件
@@ -1195,9 +1419,18 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 }
                 do {
                     try await onTelegramFile(file, name, externalID)
+                    // 完成清理续传记录（.part 已移入下载目录）
+                    if let resumeEntry {
+                        TelegramResumeStore.clear(name: resumeEntry.name,
+                                                  total: resumeEntry.total, part: resumeEntry.part)
+                    }
                     self?.telegramEvent("\(name) 已存到下载", error: false)
                 } catch {
                     try? FileManager.default.removeItem(at: file)
+                    if let resumeEntry {
+                        TelegramResumeStore.clear(name: resumeEntry.name,
+                                                  total: resumeEntry.total, part: resumeEntry.part)
+                    }
                     self?.telegramEvent("保存失败：\(error.localizedDescription)", error: true)
                 }
             }
@@ -1211,7 +1444,12 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     private func failTelegramTransfer(_ id: String, message: String) {
         if let transfer = telegramTransfers.removeValue(forKey: id) {
             try? transfer.handle?.close()
-            try? FileManager.default.removeItem(at: transfer.url)
+            // 续传传输中断/失败/取消：保留 .part 与 bitmap，重试只补
+            // 缺段（完成清理、删任务清、7 天/2GB 策略兜底）；blob
+            // 整包临时文件照旧删掉
+            if transfer.resume == nil {
+                try? FileManager.default.removeItem(at: transfer.url)
+            }
         }
         failTelegramDocument(message, force: true)
         telegramEvent(message, error: true)
@@ -1385,7 +1623,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     }
 
     /// 退出嗅探页时彻底释放 WKWebView、脚本处理器与后台探测任务
-    func shutdown() {
+    func shutdown(failDocument: Bool = true) {
         guard !isShutDown else { return }
         isShutDown = true
         cancelRecording()
@@ -1401,10 +1639,15 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         telegramBlankTask = nil
         for transfer in telegramTransfers.values {
             try? transfer.handle?.close()
-            try? FileManager.default.removeItem(at: transfer.url)
+            // 续传 .part 保留（重试补缺段），只删 blob 整包临时文件
+            if transfer.resume == nil {
+                try? FileManager.default.removeItem(at: transfer.url)
+            }
         }
         telegramTransfers = [:]
-        failTelegramDocument("下载已中断（页面已关闭），请重新点文件下载", force: true)
+        if failDocument {
+            failTelegramDocument("下载已中断（页面已关闭），请重新点文件下载", force: true)
+        }
         let ucc = webView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: "cloudnSniff")
         ucc.removeScriptMessageHandler(forName: "cloudnMSE")
@@ -1902,10 +2145,40 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       }
       // 分片回传原生侧：start → data(带 offset，原生按偏移写文件) → end。
       // 并行分段拉取时各段直接增量写原生文件，不必整包进页面内存再回传。
-      function bridgeStart(name, size){
+      function bridgeStart(name, size, resumePart){
         var ctx = {id: Math.random().toString(36).slice(2) + Date.now().toString(36), seq: 0};
-        handler.postMessage({type: 'start', id: ctx.id, name: name || 'telegram-file', size: size || 0});
+        handler.postMessage({type: 'start', id: ctx.id, name: name || 'telegram-file',
+          size: size || 0, resume: !!resumePart, part: resumePart || 0});
         return ctx;
+      }
+      // 断点续传：问原生侧已下分段 bitmap（'1'/'0' 字符串，段序对应）。
+      // 消息通道单向，原生经 __cloudnResumeReply 回调；3 秒没回应当
+      // 没有续传记录，从头下，不卡住下载
+      var resumeWaiters = new Map();
+      window.__cloudnResumeReply = function(queryId, bits){
+        var waiter = resumeWaiters.get(queryId);
+        if (waiter) { resumeWaiters.delete(queryId); waiter(bits || ''); }
+      };
+      function queryResume(name, total, part){
+        return new Promise(function(resolve){
+          var queryId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+          var timer = setTimeout(function(){
+            resumeWaiters.delete(queryId);
+            resolve('');
+          }, 3000);
+          resumeWaiters.set(queryId, function(bits){
+            clearTimeout(timer);
+            resolve(bits);
+          });
+          try {
+            handler.postMessage({type: 'resume-query', queryId: queryId,
+              name: name || '', total: total, part: part});
+          } catch (e) {
+            clearTimeout(timer);
+            resumeWaiters.delete(queryId);
+            resolve('');
+          }
+        });
       }
       function bridgePiece(ctx, offset, u8){
         handler.postMessage({type: 'data', id: ctx.id, seq: ctx.seq++, offset: offset, data: b64(u8)});
@@ -1980,7 +2253,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
       async function fetchStreamToBridge(href, fileName, signal){
         var PART = 4 * 1024 * 1024;
         var PIECE = 512 * 1024;
-        var connections = Math.min(16, Math.max(1, Math.floor(Number(window.__cloudnTGConnections) || 8)));
+        var cap = Math.min(16, Math.max(1, Math.floor(Number(window.__cloudnTGConnections) || 8)));
         var received = 0, total = 0, lastPost = 0;
         function progress(force){
           var now = Date.now();
@@ -1996,40 +2269,131 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             bridgePiece(ctx, offset + o, u8.subarray(o, Math.min(u8.length, o + PIECE)));
           }
         }
-        var first = await fetch(href, {credentials: 'include', signal: signal,
-          headers: {Range: 'bytes=0-' + (PART - 1)}});
-        if (!first.ok && first.status !== 206) throw new Error('HTTP ' + first.status);
-        if (!fileName) fileName = fileNameFromHeaders(first);
-        var range = first.headers.get('content-range') || '';
+        function sleepAbortable(ms){
+          return new Promise(function(resolve, reject){
+            if (signal && signal.aborted) { reject(new DOMException('aborted', 'AbortError')); return; }
+            var timer = setTimeout(function(){ cleanup(); resolve(); }, ms);
+            function onAbort(){ cleanup(); reject(new DOMException('aborted', 'AbortError')); }
+            function cleanup(){
+              clearTimeout(timer);
+              if (signal) signal.removeEventListener('abort', onAbort);
+            }
+            if (signal) signal.addEventListener('abort', onAbort);
+          });
+        }
+        // 先探 1 字节拿总量与文件名（不整段拉，续传时第一段可能已下）
+        var probe = await fetch(href, {credentials: 'include', signal: signal,
+          headers: {Range: 'bytes=0-0'}});
+        if (!fileName) fileName = fileNameFromHeaders(probe);
+        var range = probe.headers.get('content-range') || '';
         var m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range);
-        if (first.status === 206 && m && Number(m[1]) === 0) {
+        if (probe.status === 206 && m && Number(m[1]) === 0 && Number(m[3]) > 0) {
           total = Number(m[3]);
-          var ctx = bridgeStart(fileName, total);
+          try { await probe.arrayBuffer(); } catch (e) {}
+          // 断点续传：查已下分段 bitmap，只补没下的段；进度含已下量
+          var bits = await queryResume(fileName, total, PART);
+          var segmentCount = Math.ceil(total / PART);
+          var done = [];
+          for (var i = 0; i < segmentCount; i++) {
+            var isDone = bits.charAt(i) === '1';
+            done.push(isDone);
+            if (isDone) received += Math.min(PART, total - i * PART);
+          }
+          var missing = [];
+          for (var j = 0; j < segmentCount; j++) if (!done[j]) missing.push(j);
+          var ctx = bridgeStart(fileName, total, PART);
           try {
-            var firstBuf = new Uint8Array(await first.arrayBuffer());
-            if (firstBuf.length !== Number(m[2]) + 1) throw new Error('分段数据不完整');
-            postPieces(ctx, 0, firstBuf);
-            received = firstBuf.length;
             progress(true);
-            if (received < total) {
-              var offsets = [];
-              for (var o = received; o < total; o += PART) offsets.push(o);
-              var next = 0;
+            if (missing.length) {
+              // 自适应并发（AIMD，借鉴 tdl-next 思路）：以设置连接数
+              // 为上限，从一半起步；每成功 limit 段升 1，段超时/429/
+              // 5xx/网络错误或明显慢（<128KB/s 且耗时>10s）降一半，
+              // 失败段退避后重试（最多 6 次）。调整只发生在段完成/
+              // 失败时，不新增轮询
+              var limit = Math.max(1, Math.min(cap, Math.ceil(cap / 2)));
+              var active = 0, nextIndex = 0, successes = 0, failure = null;
+              var waiters = [];
+              function notify(){
+                var pending = waiters;
+                waiters = [];
+                pending.forEach(function(resolve){ resolve(); });
+              }
+              function fetchSegment(index){
+                var offset = index * PART;
+                var end = Math.min(total, offset + PART) - 1;
+                var attempt = 0;
+                function once(){
+                  var startedAt = Date.now();
+                  var controller = new AbortController();
+                  var onAbort = function(){ controller.abort(); };
+                  if (signal) {
+                    if (signal.aborted) controller.abort();
+                    else signal.addEventListener('abort', onAbort);
+                  }
+                  var timer = setTimeout(function(){ controller.abort(); }, 120000);
+                  return fetch(href, {credentials: 'include', signal: controller.signal,
+                    headers: {Range: 'bytes=' + offset + '-' + end}}).then(function(res){
+                    if (res.status === 429 || res.status >= 500) {
+                      var retryAfter = Number(res.headers.get('retry-after')) || 0;
+                      var err = new Error('HTTP ' + res.status);
+                      err.retryAfterMs = Math.min(30000, retryAfter * 1000);
+                      throw err;
+                    }
+                    if (res.status !== 206) throw new Error('服务器不再支持分段下载');
+                    return res.arrayBuffer();
+                  }).then(function(buf){
+                    var u8 = new Uint8Array(buf);
+                    if (u8.length !== end - offset + 1) throw new Error('分段数据不完整');
+                    postPieces(ctx, offset, u8);
+                    received += u8.length;
+                    progress(false);
+                    var elapsed = Date.now() - startedAt;
+                    if (elapsed > 10000 && u8.length / elapsed < 128) {
+                      // 明显慢：降并发，别让慢连接拖住整队
+                      limit = Math.max(1, limit - 1);
+                      successes = 0;
+                    } else if (++successes >= limit) {
+                      successes = 0;
+                      if (limit < cap) limit++;
+                    }
+                  }).catch(function(e){
+                    if (signal && signal.aborted) throw e;
+                    attempt++;
+                    limit = Math.max(1, Math.floor(limit / 2));
+                    successes = 0;
+                    if (attempt > 6) throw e;
+                    var backoff = Math.max(e.retryAfterMs || 0,
+                      Math.min(15000, 1000 * Math.pow(2, attempt - 1))) +
+                      Math.floor(Math.random() * 500);
+                    return sleepAbortable(backoff).then(once);
+                  }).finally(function(){
+                    clearTimeout(timer);
+                    if (signal) signal.removeEventListener('abort', onAbort);
+                  });
+                }
+                return once();
+              }
               var worker = async function(){
-                while (next < offsets.length) {
-                  var offset = offsets[next++];
-                  var end = Math.min(total, offset + PART) - 1;
-                  var res = await fetch(href, {credentials: 'include', signal: signal,
-                    headers: {Range: 'bytes=' + offset + '-' + end}});
-                  if (res.status !== 206) throw new Error('服务器不再支持分段下载');
-                  var buf = new Uint8Array(await res.arrayBuffer());
-                  if (buf.length !== end - offset + 1) throw new Error('分段数据不完整');
-                  postPieces(ctx, offset, buf);
-                  received += buf.length;
-                  progress(false);
+                while (!failure) {
+                  if (nextIndex >= missing.length) return;
+                  if (active >= limit) {
+                    await new Promise(function(resolve){ waiters.push(resolve); });
+                    continue;
+                  }
+                  var index = missing[nextIndex++];
+                  active++;
+                  try {
+                    await fetchSegment(index);
+                  } catch (e) {
+                    if (!failure) failure = e;
+                  } finally {
+                    active--;
+                    notify();
+                  }
                 }
               };
-              await Promise.all(Array.from({length: Math.min(connections, offsets.length)}, worker));
+              await Promise.all(Array.from({length: Math.min(cap, missing.length)}, worker));
+              if (failure) throw failure;
             }
             if (received !== total) throw new Error('文件不完整');
             progress(true);
@@ -2040,16 +2404,18 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           }
           return;
         }
-        // 不支持分段：顺序流式读增量回传（第一段响应就是整包流）
-        total = Number(first.headers.get('content-length')) || 0;
+        if (!probe.ok) throw new Error('HTTP ' + probe.status);
+        if (probe.status === 206) throw new Error('服务器分段响应异常');
+        // 不支持分段：顺序流式读增量回传（探针响应就是整包流，无续传）
+        total = Number(probe.headers.get('content-length')) || 0;
         var ctx2 = bridgeStart(fileName, total);
         try {
-          if (!first.body || !first.body.getReader) {
-            var whole = new Uint8Array(await first.arrayBuffer());
+          if (!probe.body || !probe.body.getReader) {
+            var whole = new Uint8Array(await probe.arrayBuffer());
             postPieces(ctx2, 0, whole);
             received = whole.length;
           } else {
-            var reader = first.body.getReader();
+            var reader = probe.body.getReader();
             while (true) {
               var step = await reader.read();
               if (step.done) break;
@@ -2109,7 +2475,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             status('已取消下载', false);
             return;
           }
-          status('下载失败：' + String(e && e.message || e) + '，请重试', true);
+          status('下载失败：' + String(e && e.message || e) + '，已保留进度，重新下载可续传', true);
         });
         return true;
       }

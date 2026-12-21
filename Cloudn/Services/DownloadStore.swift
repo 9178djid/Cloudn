@@ -232,6 +232,11 @@ final class DownloadStore {
         for item in batch where item.isExternal && item.status.isActive {
             externalCancellers.removeValue(forKey: item.id)?()
         }
+        // 用户删任务时清掉该文件的续传数据（取消不删记录、保留续传，
+        // 失败保留供重试；只有明确删任务才清）
+        for item in batch where item.isExternal {
+            TelegramResumeStore.clear(name: item.request.fileName)
+        }
         for item in batch where item.backgrounded { background.cancel(itemId: item.id) }
         // 已移到外部文件夹的文件不在下载目录里，引擎删不到，这里删
         if deleteFile {

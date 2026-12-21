@@ -23,11 +23,12 @@ struct DownloadStateControl: View {
                         .foregroundStyle(Color.success)
                         .accessibilityLabel("已下载")
                 case .failed where item.isExternal:
-                    // 外部任务（Telegram 文件）引擎续不了：不给重试键，
-                    // 行内文案说明回 Telegram 页面重新下载
-                    IconView(.warning, size: size * 0.6)
-                        .foregroundStyle(Color.clayInk)
-                        .accessibilityLabel("下载失败，请回到 Telegram 页面重新下载")
+                    // 外部任务（Telegram 文件）失败给重试键：回来源重新
+                    // 触发，已下分段靠续传 bitmap 不重拉（start 由列表页
+                    // 接到后台直下/手动页）
+                    Button(action: start) { IconView(.refresh, size: size * 0.55) }
+                        .buttonStyle(CircleIconButtonStyle(size: size, foreground: Color.clayInk))
+                        .accessibilityLabel("下载失败，重试续传")
                 case .failed:
                     Button { retry(item) } label: { IconView(.refresh, size: size * 0.55) }
                         .buttonStyle(CircleIconButtonStyle(size: size, foreground: Color.clayInk))

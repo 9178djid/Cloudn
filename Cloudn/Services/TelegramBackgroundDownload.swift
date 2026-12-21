@@ -718,6 +718,20 @@ final class TelegramBackgroundDownloader {
                             status = prefix + "正在下载文件" + (progress.isEmpty ? "…" : " · \(progress)")
                         }
                         documentSince = Date()
+                    } else if detail.hasPrefix("document-menu-retry")
+                                || detail.hasPrefix("document-menu-nosave") {
+                        // 菜单没开/无保存项、页面内正在换路径重试（有界）：
+                        // 不按没开始误杀，状态说清在打开菜单
+                        status = prefix + "正在打开文件菜单…"
+                        documentSince = Date()
+                    } else if detail.hasPrefix("document-save-waiting") {
+                        // 已触发保存但 blob 回传一直没来：与菜单没触发分清
+                        if let since = documentSince, Date().timeIntervalSince(since) > 90,
+                           !pageStatus.contains("正在保存") {
+                            itemFailed("文件已触发保存但没有回传到下载列表，请打开页面手动点文件")
+                            break
+                        }
+                        status = prefix + "文件已缓存，正在保存…"
                     } else if let since = documentSince, Date().timeIntervalSince(since) > 90,
                               !pageStatus.contains("正在下载"), !pageStatus.contains("正在保存") {
                         itemFailed("文件下载没有开始（页面里没触发到下载，请打开页面手动点文件）")
@@ -730,7 +744,14 @@ final class TelegramBackgroundDownloader {
                     itemFailed("下载长时间无进度，已停止")
                 }
             case "error":
-                itemFailed("自动下载失败（\(detail.isEmpty ? "页面无可用下载路径" : detail)）")
+                if detail.hasPrefix("document-menu-missing") {
+                    let labels = String(detail.dropFirst("document-menu-missing:".count))
+                    itemFailed(labels.isEmpty
+                        ? "文件菜单里没有下载/保存项，请打开页面手动点文件"
+                        : "文件菜单里没有下载/保存项（菜单：\(labels)），请打开页面手动点文件")
+                } else {
+                    itemFailed("自动下载失败（\(detail.isEmpty ? "页面无可用下载路径" : detail)）")
+                }
             default:
                 break
             }
@@ -768,7 +789,9 @@ final class TelegramBackgroundDownloader {
         stopKeepAlive()
         pollTask?.cancel()
         pollTask = nil
-        browser?.shutdown()
+        // 后台任务收尾时文件会话已由 finish/itemFailed 处理，shutdown
+        // 再 force 标「页面已关闭」会覆盖真实失败原因（v1.4.25 截图）
+        browser?.shutdown(failDocument: false)
         browser = nil
         holder?.removeFromSuperview()
         holder = nil
@@ -1056,7 +1079,8 @@ final class TelegramBackgroundDownloader {
           if (!S || S.gen !== gen) {
             S = window.__cloudnAuto = {gen: gen, clicks: 0, lastClick: 0, triggered: false,
               viewerTriggered: false, docClicked: false, downloadState: '',
-              locatingSince: 0, lastIm: 0, docStage: 0, docPolls: 0};
+              locatingSince: 0, lastIm: 0, docStage: 0, docPolls: 0,
+              docMenuTries: 0, docIconTried: false, docStage2Polls: 0};
           }
           function out(state, detail){ return JSON.stringify({state: state, detail: detail || ''}); }
           // iPhone 上消息菜单靠长按打开（touchstart 后保持约 400ms），
@@ -1204,35 +1228,90 @@ final class TelegramBackgroundDownloader {
               sizeText = ((sizeEl && sizeEl.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60);
             }
             var isDownloading = !!(docEl && docEl.classList && docEl.classList.contains('downloading'));
+            var isDownloaded = !!(docEl && docEl.classList && docEl.classList.contains('downloaded'));
             if (S.docStage === 1) {
               // 等右键菜单出现并点 Download：菜单项直达 downloadToDisc
               // 保存路径。直接合成点击文件行会被 WebK 判 isTrusted=false，
               // 只下载到缓存不保存（tweb document.ts 的 save 判定），
               // 这是文件下不进列表的根因，菜单路径没有这个检查。
-              var items = document.querySelectorAll('.btn-menu-item, .menu-item, [class*="btn-menu-item"]');
+              // 只认可见菜单项：WebK DOM 里常驻隐藏菜单模板，旧版把隐藏
+              // 项也算「菜单已开」，缓存气泡菜单没有 Download 时在
+              // stage1/stage3 之间打转到 90 秒误报没开始（v1.4.25 实测）。
+              // 保存项文案按变体匹配（Download/Save As/保存/另存为），
+              // 排除 Save to Saved Messages 这类转发项。
+              var allItems = document.querySelectorAll('.btn-menu-item, .menu-item, [class*="btn-menu-item"]');
+              var items = [];
+              for (var vi = 0; vi < allItems.length; vi++) {
+                var r = allItems[vi].getBoundingClientRect && allItems[vi].getBoundingClientRect();
+                if (r && r.width > 0 && r.height > 0) items.push(allItems[vi]);
+              }
               for (var mi = 0; mi < items.length; mi++) {
                 var label = (items[mi].textContent || '').replace(/\s+/g, ' ').trim();
-                if (/^(Download|下载)(\s|$|…|\.)/.test(label) &&
+                if (/^(Download|Save As|Save file|Save|下载文件|下载|保存文件|另存为|保存)(\s|$|…|\.)/.test(label) &&
+                    !/Saved Messages|收藏|保存到/.test(label) &&
                     !(items[mi].classList && items[mi].classList.contains('disabled'))) {
                   items[mi].click();
                   S.docStage = 2;
+                  S.docStage2Polls = 0;
                   return out('downloading', 'document-progress:' + (sizeText || '已触发'));
                 }
               }
-              if (isDownloading) { S.docStage = 2; return out('downloading', 'document-progress:' + sizeText); }
+              if (isDownloading) { S.docStage = 2; S.docStage2Polls = 0; return out('downloading', 'document-progress:' + sizeText); }
               if (items.length > 0 && S.docPolls > 3) {
-                // 菜单开了但没有 Download 项（限制保存等）：关菜单，
-                // 退回点文件行先拉到缓存，拉完再开菜单保存
+                // 可见菜单开了但没有保存项：关菜单。已缓存还走 stage3
+                // 拉缓存再开菜单只会打转——改点文件行图标兜底触发保存
+                // （stage4），图标也试过就明确回报菜单缺项，不等 90 秒。
+                var labels = items.map(function(it){
+                  return (it.textContent || '').replace(/\s+/g, ' ').trim();
+                }).filter(Boolean).slice(0, 8).join('/');
                 try {
                   document.dispatchEvent(new KeyboardEvent('keydown',
                     {key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true}));
                 } catch (e) {}
-                S.docStage = 3;
                 S.docPolls = 0;
+                if (isDownloaded && !S.docIconTried) {
+                  S.docStage = 4;
+                  return out('downloading', 'document-menu-nosave:' + labels.slice(0, 120));
+                }
+                if (isDownloaded) return out('error', 'document-menu-missing:' + labels.slice(0, 120));
+                S.docStage = 3;
                 return out('downloading', 'document-waiting');
               }
-              if (S.docPolls > 6) { S.docStage = 3; S.docPolls = 0; }
+              if (S.docPolls > 6) {
+                // 菜单一直没开（长按没生效）：换目标重试长按+contextmenu，
+                // 最多 3 次；已缓存重试完走图标兜底，未缓存走拉缓存
+                S.docPolls = 0;
+                S.docMenuTries++;
+                if (S.docMenuTries > 3) {
+                  S.docStage = isDownloaded && !S.docIconTried ? 4 : 3;
+                  return out('downloading', 'document-menu-retry');
+                }
+                var pressTarget = docEl || bubble;
+                if (pressTarget) {
+                  longPress(pressTarget);
+                  try {
+                    pressTarget.dispatchEvent(new MouseEvent('contextmenu',
+                      {bubbles: true, cancelable: true, view: window}));
+                  } catch (e) {}
+                }
+                return out('downloading', 'document-menu-retry');
+              }
               return out('downloading', 'document-waiting');
+            }
+            if (S.docStage === 4) {
+              // 菜单无保存项的兜底：点文件行下载图标/整行（完整指针序列），
+              // 部分 WebK 版本已缓存时点图标直接走保存生成 blob；随后按
+              // 缓存保存等回传，回传没来由 Swift 分清文案判失败
+              S.docIconTried = true;
+              S.docStage = 2;
+              S.docStage2Polls = 0;
+              if (docEl) {
+                var iconEl = docEl.querySelector('.document-download, .document-ico, .preloader') || docEl;
+                ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function(type){
+                  try { iconEl.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window})); } catch (e) {}
+                });
+              }
+              return out('downloading', 'document-cached:' + sizeText);
             }
             if (S.docStage === 3) {
               // 退回路径：点文件行下载图标把文件拉进缓存
@@ -1243,10 +1322,14 @@ final class TelegramBackgroundDownloader {
                 });
               }
               if (isDownloading) return out('downloading', 'document-progress:' + sizeText);
-              if (docEl && docEl.classList && docEl.classList.contains('downloaded') && S.docPolls > 2) {
-                // 已拉到缓存：再开右键菜单点 Download 保存（走缓存秒存）
+              if (isDownloaded && S.docPolls > 2) {
+                // 已拉到缓存：再开右键菜单点保存项（走缓存秒存）。
+                // 图标兜底已试过还回这里说明菜单/图标都没触发保存，
+                // 不再打转，直接回报菜单缺项
+                if (S.docIconTried) return out('error', 'document-menu-missing:');
                 S.docStage = 1;
                 S.docPolls = 0;
+                S.docMenuTries = 0;
                 if (bubble) longPress(bubble);
                 return out('downloading', 'document-progress:' + (sizeText || '已缓存'));
               }
@@ -1256,8 +1339,14 @@ final class TelegramBackgroundDownloader {
             // downloading：文件已在缓存里，WebK 直接走保存生成 blob
             // 回传，从不进 downloading 类。明确回报缓存保存，Swift
             // 进保存中宽限等回传，不等进度文本变化（恒为总大小）续命
-            if (docEl && docEl.classList && docEl.classList.contains('downloaded') && !isDownloading)
+            if (isDownloaded && !isDownloading) {
+              // 缓存保存回报只续命约 45 秒：blob 回传真开始后页面状态
+              // 会变；一直没回传就换 detail 让 Swift 按「回传没开始」
+              // 判失败，不靠恒定 detail 把宽限无限续下去
+              S.docStage2Polls++;
+              if (S.docStage2Polls > 45) return out('downloading', 'document-save-waiting');
               return out('downloading', 'document-cached:' + sizeText);
+            }
             if (isDownloading || sizeText) return out('downloading', 'document-progress:' + sizeText);
             return out('downloading', 'document-waiting');
           }

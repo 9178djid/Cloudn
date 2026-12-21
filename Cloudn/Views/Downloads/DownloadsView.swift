@@ -75,7 +75,8 @@ struct DownloadsView: View {
             if selecting {
                 SelectMark(on: on).transition(.move(edge: .leading).combined(with: .opacity))
             }
-            DownloadRow(item: item, refreshing: refreshing.contains(item.id), showsControl: !selecting, save: save)
+            DownloadRow(item: item, refreshing: refreshing.contains(item.id), showsControl: !selecting, save: save,
+                        onRetryExternal: { retryTelegram(item) })
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -131,10 +132,15 @@ struct DownloadsView: View {
     /// 右滑：下载中给「暂停」，暂停 / 失败给「继续」，已完成没有（不注册空的右滑，免得出现错位的按钮）
     private func leadingAction(_ item: DownloadItem) -> SwipeAction.Item? {
         if item.isExternal {
-            // 外部任务右滑是取消（真停页面拉取），不叫暂停
-            return item.status.isActive
-                ? SwipeAction.Item(title: "取消", glyph: .close, tint: Color.swipeDestructive) { app.downloads.pause(item) }
-                : nil
+            // 外部任务右滑是取消（真停页面拉取），不叫暂停；
+            // 失败的给重试：回来源重新触发，已下分段续传不重拉
+            if item.status.isActive {
+                return SwipeAction.Item(title: "取消", glyph: .close, tint: Color.swipeDestructive) { app.downloads.pause(item) }
+            }
+            if item.status == .failed {
+                return SwipeAction.Item(title: "重试", glyph: .refresh, tint: Color.swipePositive) { retryTelegram(item) }
+            }
+            return nil
         }
         if item.status.isActive {
             return SwipeAction.Item(title: "暂停", glyph: .pause, tint: Color.swipeNeutral) { app.downloads.pause(item) }
@@ -525,7 +531,9 @@ struct DownloadsView: View {
             if item.status.isActive {
                 Button(role: .destructive) { app.downloads.pause(item) } label: { Label("取消下载", glyph: .close) }
             }
-            // 失败/中断的外部任务没有继续：回 Telegram 页面重新点文件下载
+            if item.status == .failed {
+                Button { retryTelegram(item) } label: { Label("重试（续传已下部分）", glyph: .refresh) }
+            }
         } else {
             if item.status.isActive {
                 Button { app.downloads.pause(item) } label: { Label("暂停", glyph: .pause) }
@@ -560,6 +568,19 @@ struct DownloadsView: View {
     static func revealInFiles(_ url: URL) {
         guard let target = URL(string: "shareddocuments://" + url.path) else { return }
         UIApplication.shared.open(target)
+    }
+
+    /// Telegram 任务重试：消息链接走后台直下重新触发，手动页来的
+    /// 打开原页面再点一次；两种都靠续传 bitmap 只补没下的分段
+    private func retryTelegram(_ item: DownloadItem) {
+        let url = item.request.url
+        if SnifferBrowser.isTelegramMessageLink(url) {
+            app.telegramBackground.start(url: url, downloads: app.downloads) { message, isError in
+                app.show(message, error: isError)
+            }
+        } else {
+            telegramManualURL = url.isEmpty ? "https://web.telegram.org/k/" : url
+        }
     }
 
     private func refresh(_ item: DownloadItem) {
@@ -822,6 +843,8 @@ struct DownloadRow: View {
     var refreshing = false
     var showsControl = true
     var save: Save?
+    /// 失败的 Telegram 任务行尾重试（续传已下分段）
+    var onRetryExternal: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -885,7 +908,9 @@ struct DownloadRow: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel(save.label)
                 } else {
-                    DownloadStateControl(item: item, busy: refreshing || item.status == .merging) {}
+                    DownloadStateControl(item: item, busy: refreshing || item.status == .merging) {
+                        onRetryExternal?()
+                    }
                 }
             }
         }
