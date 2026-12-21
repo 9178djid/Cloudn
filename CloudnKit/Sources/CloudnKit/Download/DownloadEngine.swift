@@ -84,6 +84,10 @@ public actor DownloadEngine {
             let restored = saved.map { item in
                 var copy = item
                 if (copy.status == .running && !copy.backgrounded) || copy.status == .merging { copy.status = .paused }
+                // 外部喂入任务靠页面拉取，进程被杀后页面没了：标暂停并说明回来源重试，别假装能继续
+                if copy.isExternal, copy.status == .paused, copy.errorMessage == nil {
+                    copy.errorMessage = "下载中断，请回到 Telegram 页面重新下载"
+                }
                 if copy.status != .running { copy.backgrounded = false }
                 return copy
             }
@@ -200,7 +204,8 @@ public actor DownloadEngine {
     public func pause(_ ids: [UUID]) {
         var touched = false
         for id in ids {
-            guard let i = index(id), items[i].status.isActive else { continue }
+            // 外部任务暂停不了（页面拉取停不下来再续）：取消走 removeExternal，store 层拦截
+            guard let i = index(id), items[i].status.isActive, !items[i].isExternal else { continue }
             runners[id]?.cancel()
             runners[id] = nil
             runIds[id] = nil
@@ -224,7 +229,8 @@ public actor DownloadEngine {
         suspended = false
         var touched = false
         for id in ids {
-            guard let i = index(id), items[i].status == .paused || items[i].status == .failed else { continue }
+            guard let i = index(id), !items[i].isExternal,
+                  items[i].status == .paused || items[i].status == .failed else { continue }
             handOffBlocked.remove(id)
             items[i].status = .queued
             items[i].errorMessage = nil
@@ -293,7 +299,7 @@ public actor DownloadEngine {
     /// 同一类下载（直链 / m3u8 / 分轨 / BT）；分轨的音轨直链换了不算换类
     static func sameKind(_ a: DownloadKind, _ b: DownloadKind) -> Bool {
         switch (a, b) {
-        case (.file, .file), (.hls, .hls), (.dash, .dash), (.torrent, .torrent): return true
+        case (.file, .file), (.hls, .hls), (.dash, .dash), (.torrent, .torrent), (.external, .external): return true
         default: return false
         }
     }
@@ -356,7 +362,8 @@ public actor DownloadEngine {
         }
         guard !suspended else { return }
         let limit = max(1, settings().maxConcurrentTasks)
-        var running = items.filter { $0.status == .running || $0.status == .merging }.count
+        // 外部任务不占引擎并发名额（它在页面里下，不用引擎连接）
+        var running = items.filter { ($0.status == .running || $0.status == .merging) && !$0.isExternal }.count
         // 队列按创建时间先进先出
         for item in items.reversed() where item.status == .queued {
             guard running < limit else { break }
@@ -409,7 +416,7 @@ public actor DownloadEngine {
         let size = total > 0 ? total : expected
         guard size > 0 else { return 0 }
         switch kind {
-        case .file, .torrent:
+        case .file, .torrent, .external:
             return max(0, size - received)
         case .hls:
             return expected > 0 ? max(0, doubled(expected) - received) : 0
@@ -498,6 +505,10 @@ public actor DownloadEngine {
             try await merger(video, audio, output)
             try Task.checkCancellation()
             return output
+        case .external:
+            // 调度器不该启动它（beginExternal 直接置 running、resume 已拦截）：
+            // 真走到这里也明确失败，不拿来源页面地址当直链乱下
+            throw TransferError("该文件需回到 Telegram 页面重新下载")
         case .torrent(let files):
             guard let magnet = MagnetLink.parse(request.url) else { throw TransferError("磁力链接无效") }
             return try await TorrentTransfer(magnet: magnet, selection: files, workDir: dir, cacheDir: torrentCacheDirectory, progress: box,
@@ -947,7 +958,7 @@ public actor DownloadEngine {
     public func pauseForegroundForSuspension() -> [UUID] {
         // 先挂起调度，暂停时排队的任务不会顶上来（挂起期间跑不完，下次启动还会变成「暂停」）
         suspended = true
-        let ids = items.filter { $0.status == .running && !$0.backgrounded }.map(\.id)
+        let ids = items.filter { $0.status == .running && !$0.backgrounded && !$0.isExternal }.map(\.id)
         pause(ids)
         return ids
     }
@@ -1028,7 +1039,7 @@ public actor DownloadEngine {
         if active {
             changed()
             // 「同时下载任务」调大后，排队中的任务不用等别的任务结束才开始
-            let running = items.filter { $0.status == .running || $0.status == .merging }.count
+            let running = items.filter { ($0.status == .running || $0.status == .merging) && !$0.isExternal }.count
             if !suspended, running < max(1, settings().maxConcurrentTasks), items.contains(where: { $0.status == .queued }) {
                 schedule()
             }
@@ -1098,6 +1109,72 @@ extension DownloadEngine {
     /// 把应用里已经生成好的本地文件（如网页嗅探录制的视频流）登记为一条已完成的下载：
     /// 文件移入下载目录（按 request 的文件名 / 文件夹，重名自动编号），走正常的完成回调（通知、存相册等）。
     /// 移动失败时不留下任务记录，错误抛给调用方。
+    /// 登记一条外部喂入任务（Telegram 文件在页面里拉取）：一开始就进列表显示
+    /// 进行中，进度由 updateExternal 回报，拉完 finishExternal 合并成已完成，
+    /// 不另建一条。引擎不下载它、不占并发名额。
+    @discardableResult
+    public func beginExternal(request: DownloadRequest) -> UUID {
+        var req = request
+        req.kind = .external
+        var item = DownloadItem(request: req)
+        item.status = .running
+        item.totalBytes = req.expectedSize
+        items.insert(item, at: 0)
+        lastBytes[item.id] = (0, Date())
+        changed(force: true)
+        ensureTicker()
+        return item.id
+    }
+
+    /// 外部任务进度回报（页面字节进度）：只涨不退，总量已知时更新总量；
+    /// 已结束/已取消的任务忽略迟到回报。发布由 tick 每 0.5 秒合并，
+    /// 这里不直接 publish，免得页面高频回报刷爆列表重绘。
+    public func updateExternal(_ id: UUID, received: Int64, total: Int64) {
+        guard let i = index(id), items[i].isExternal, items[i].status == .running else { return }
+        if total > 0 { items[i].totalBytes = total }
+        let capped = items[i].totalBytes > 0 ? min(received, items[i].totalBytes) : received
+        if capped > items[i].receivedBytes { items[i].receivedBytes = capped }
+    }
+
+    /// 外部任务拉完落盘：文件移入下载目录、任务变已完成（与 importFinishedFile
+    /// 同一条完成路径：通知、存相册、重名编号都一致），不新建任务。
+    /// 任务已被取消删除时抛错，调用方删临时文件。
+    @discardableResult
+    public func finishExternal(_ id: UUID, output: URL, fileName: String? = nil) async throws -> DownloadItem {
+        guard let i = index(id), items[i].isExternal else { throw CloudnError("下载已取消") }
+        if let fileName, !fileName.isEmpty { items[i].request.fileName = fileName }
+        items[i].status = .merging
+        await finish(id, output: output)
+        guard let j = index(id) else { throw CloudnError("保存失败") }
+        if items[j].status == .completed { return items[j] }
+        throw CloudnError(items[j].errorMessage ?? "保存失败")
+    }
+
+    /// 外部任务失败：留在列表标失败并说明原因，不静默消失（重试回来源页面）
+    public func failExternal(_ id: UUID, message: String) {
+        guard let i = index(id), items[i].isExternal, items[i].status.isActive else { return }
+        items[i].status = .failed
+        items[i].speed = 0
+        items[i].errorMessage = message
+        items[i].finishedAt = Date()
+        lastBytes[id] = nil
+        changed(force: true)
+        if let onFailed {
+            let item = items[i]
+            Task { await onFailed(item) }
+        }
+        schedule()
+    }
+
+    /// 外部任务取消：整条移除（页面拉取由调用方先真停），不留失败记录
+    public func removeExternal(_ id: UUID) {
+        guard let i = index(id), items[i].isExternal else { return }
+        items.remove(at: i)
+        lastBytes[id] = nil
+        changed(force: true)
+        schedule()
+    }
+
     @discardableResult
     public func importFinishedFile(_ file: URL, request: DownloadRequest) async throws -> DownloadItem {
         var item = DownloadItem(request: request)

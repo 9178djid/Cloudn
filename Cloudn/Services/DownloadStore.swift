@@ -37,6 +37,10 @@ final class DownloadStore {
     @ObservationIgnored private let activity = DownloadActivity()
     /// 已移到外部文件夹的文件的位置（由 AppModel 提供，依赖设置里的文件夹书签）
     @ObservationIgnored var exportedURL: ((DownloadItem) -> URL?)?
+    /// 外部任务（Telegram 文件）的真取消：列表里取消/删除进行中的外部任务时
+    /// 调用它停掉页面里的拉取。由持有页面的 owner（后台直下/手动页）登记，
+    /// 任务结束即注销；没有登记者（进程重启后）只删记录。
+    @ObservationIgnored private var externalCancellers: [UUID: () -> Void] = [:]
 
     init(engine: DownloadEngine, resolvers: ShareResolvers, videoService: VideoParseService, background: BackgroundTransfers) {
         self.engine = engine
@@ -144,31 +148,84 @@ final class DownloadStore {
         return try await engine.importFinishedFile(url, request: request)
     }
 
+    // MARK: 外部喂入任务（Telegram 文件：页面拉取、bridge 回传）
+
+    /// 文件下载一开始就登记进列表（进行中）：文件名/预期大小先占位，
+    /// 进度随后回报，拉完合并成已完成，不另建一条
+    func beginExternal(name: String, expectedSize: Int64, source: String, page: String,
+                       cancel: @escaping () -> Void) async -> UUID {
+        let id = await engine.beginExternal(request: DownloadRequest(
+            url: page, fileName: name, kind: .external, expectedSize: expectedSize, source: source))
+        externalCancellers[id] = cancel
+        return id
+    }
+
+    func updateExternal(_ id: UUID, received: Int64, total: Int64) {
+        Task { await engine.updateExternal(id, received: received, total: total) }
+    }
+
+    /// 拉完落盘合并进已登记的那条；成功/失败都注销取消器
+    @discardableResult
+    func finishExternal(_ id: UUID, file: URL, name: String) async throws -> DownloadItem {
+        externalCancellers[id] = nil
+        return try await engine.finishExternal(id, output: file, fileName: name)
+    }
+
+    func failExternal(_ id: UUID, message: String) {
+        externalCancellers[id] = nil
+        Task { await engine.failExternal(id, message: message) }
+    }
+
+    /// 只移除外部任务记录、不触发取消器（owner 自己已停页面时用，防递归）
+    func removeExternalRecord(_ id: UUID) {
+        externalCancellers[id] = nil
+        Task { await engine.removeExternal(id) }
+    }
+
+    /// 取消外部任务：先真停页面拉取，再移除列表记录
+    func cancelExternal(_ id: UUID) {
+        externalCancellers.removeValue(forKey: id)?()
+        Task { await engine.removeExternal(id) }
+    }
+
     // 交给后台会话的分片要一并撤掉，否则会在任务暂停 / 删除后继续占用流量
     func pause(_ item: DownloadItem) {
+        // 外部任务没有暂停（页面拉取停下就续不上）：列表里的暂停即取消，真停页面
+        if item.isExternal { cancelExternal(item.id); return }
         background.cancel(itemId: item.id)
         Task { await engine.pause(item.id) }
     }
-    func resume(_ item: DownloadItem) { Task { await engine.resume(item.id) } }
+    func resume(_ item: DownloadItem) {
+        // 外部任务失败/中断后引擎续不了（没有直链）：留在原地，文案已说明回页面重试
+        guard !item.isExternal else { return }
+        Task { await engine.resume(item.id) }
+    }
     func remove(_ item: DownloadItem, deleteFile: Bool) {
         remove([item], deleteFile: deleteFile)
     }
     func pauseAll() {
+        // 全部暂停不取消外部任务（那是取消不是暂停）：它继续在页面里拉，
+        // 用户要停就单独取消那条
         for item in items where item.backgrounded { background.cancel(itemId: item.id) }
         Task { await engine.pauseAll() }
     }
 
     /// 批量操作：引擎只落盘、发布一次
     func pause(_ batch: [DownloadItem]) {
+        for item in batch where item.isExternal && item.status.isActive { cancelExternal(item.id) }
         for item in batch where item.backgrounded { background.cancel(itemId: item.id) }
-        let ids = batch.map(\.id)
+        let ids = batch.filter { !$0.isExternal }.map(\.id)
         Task { await engine.pause(ids) }
     }
     func resume(_ batch: [DownloadItem]) {
-        let ids = batch.map(\.id)
+        let ids = batch.filter { !$0.isExternal }.map(\.id)
         Task { await engine.resume(ids) }
     }
     func remove(_ batch: [DownloadItem], deleteFile: Bool) {
+        // 删除进行中的外部任务先真停页面拉取，免得删了记录还在后台拉
+        for item in batch where item.isExternal && item.status.isActive {
+            externalCancellers.removeValue(forKey: item.id)?()
+        }
         for item in batch where item.backgrounded { background.cancel(itemId: item.id) }
         // 已移到外部文件夹的文件不在下载目录里，引擎删不到，这里删
         if deleteFile {

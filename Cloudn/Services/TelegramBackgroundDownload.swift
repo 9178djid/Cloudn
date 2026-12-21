@@ -82,6 +82,10 @@ final class TelegramBackgroundDownloader {
     /// 枚举时每条的预期类型（mid → image/video/file/audio）：驱动查看器
     /// 就绪判定（视频等视频源、别拿封面图触发）和落盘前校验
     @ObservationIgnored private var kindByMid: [String: String] = [:]
+    /// 枚举时每条的文件名（文件消息登记进下载列表时用）
+    @ObservationIgnored private var nameByMid: [String: String] = [:]
+    /// 已登记进列表的文件条目（每条只登记一次，防落盘合并后轮询又登记一条僵尸）
+    @ObservationIgnored private var docBegunMids: Set<String> = []
     /// 下到封面图已重试过的条目：只重试一次，第二次仍错就明确失败
     @ObservationIgnored private var coverRetried: Set<String> = []
     /// 等待勾选期间补抓缩略图的轮次（有界，抓满或超轮次即停）
@@ -145,6 +149,8 @@ final class TelegramBackgroundDownloader {
         generation = 0
         awaitingFile = false
         kindByMid = [:]
+        nameByMid = [:]
+        docBegunMids = []
         coverRetried = []
         thumbPolls = 0
         lastName = ""
@@ -174,7 +180,7 @@ final class TelegramBackgroundDownloader {
             self.holder = holder
         }
 
-        browser.onTelegramFile = { [weak self] file, name in
+        browser.onTelegramFile = { [weak self] file, name, externalID in
             // 导入期间先摘掉 awaitingFile：迟到的错误事件不能把正在导入的
             // 这一条算失败、更不能误杀下一条；导入本身失败在这里计数
             self?.awaitingFile = false
@@ -200,7 +206,12 @@ final class TelegramBackgroundDownloader {
                 return
             }
             do {
-                _ = try await downloads.importLocalFile(file, name: name, source: "Telegram", page: url)
+                // 文件消息已先登记进行中任务：合并进那条；媒体照旧落盘登记
+                if let externalID {
+                    _ = try await downloads.finishExternal(externalID, file: file, name: name)
+                } else {
+                    _ = try await downloads.importLocalFile(file, name: name, source: "Telegram", page: url)
+                }
             } catch {
                 self?.itemFailed("保存失败：\(error.localizedDescription)")
                 throw error
@@ -219,6 +230,22 @@ final class TelegramBackgroundDownloader {
             } else if self.running, !message.hasSuffix("已存到下载") {
                 self.status = self.prefix + message
             }
+        }
+        // 文件消息登记/进度/失败进下载列表；列表里取消那条 = 取消整单直下
+        browser.onTelegramDocumentBegin = { [weak self] name, size in
+            guard let self, !self.finished else { return nil }
+            return await downloads.beginExternal(name: name, expectedSize: size, source: "Telegram", page: url) { [weak self] in
+                self?.cancel()
+            }
+        }
+        browser.onTelegramDocumentProgress = { id, received, total in
+            downloads.updateExternal(id, received: received, total: total)
+        }
+        browser.onTelegramDocumentFail = { id, message in
+            downloads.failExternal(id, message: message)
+        }
+        browser.onTelegramDocumentDiscard = { id in
+            downloads.removeExternalRecord(id)
         }
         pollTask = Task { [weak self] in await self?.poll(url: url) }
     }
@@ -321,6 +348,14 @@ final class TelegramBackgroundDownloader {
 
     func cancel() {
         guard running else { return }
+        // 文件任务已登记进列表：移除记录并真停页面拉取（先 discard 免得
+        // store 取消器回调 cancel() 递归；列表里取消走的也是这里）
+        if let browser {
+            if let id = browser.discardTelegramDocumentID() {
+                downloads?.removeExternalRecord(id)
+            }
+            browser.cancelTelegramPageDownload()
+        }
         let selecting = pendingChoices != nil
         let remaining = queue.count > 1 && index + 1 < queue.count
         finish(success: nil)
@@ -368,6 +403,8 @@ final class TelegramBackgroundDownloader {
 
     private func itemFailed(_ reason: String) {
         guard !finished else { return }
+        // 文件任务已登记进列表：标失败留记录，不静默消失（媒体无登记、空操作）
+        browser?.failTelegramDocument(reason)
         // 单条（非相册勾选）保持旧行为：直接失败卡片，文案原样
         if queue.count <= 1, !fromGroup {
             finish(failure: reason, url: currentURL)
@@ -545,6 +582,7 @@ final class TelegramBackgroundDownloader {
                 truncated = choices.count > Self.maxGroupItems
                 choices = Array(choices.prefix(Self.maxGroupItems))
                 kindByMid = Dictionary(uniqueKeysWithValues: choices.map { ($0.mid, $0.kind) })
+                nameByMid = Dictionary(uniqueKeysWithValues: choices.map { ($0.mid, $0.name) })
                 groupKnown = true
                 if choices.count > 1 {
                     fromGroup = true
@@ -607,6 +645,25 @@ final class TelegramBackgroundDownloader {
                 let pageStatus = browser.telegramStatus ?? ""
                 status = prefix + (pageStatus.hasPrefix("正在") ? pageStatus : "正在下载…")
                 if detail.hasPrefix("document") {
+                    // 文件下载一开始就登记进下载列表（进行中），进度跟气泡
+                    // 字节文本回报；拉完合并进这一条。名字来自枚举，大小
+                    // 从进度文本解析（"12.3 MB / 287.8 MB"）。
+                    let docName = nameByMid[mid] ?? ""
+                    if !docName.isEmpty, !docBegunMids.contains(mid) {
+                        docBegunMids.insert(mid)
+                        let parsed = SnifferBrowser.parseByteText(
+                            detail.hasPrefix("document-progress:")
+                                ? String(detail.dropFirst("document-progress:".count)) : "")
+                        browser.beginTelegramDocument(name: docName, size: parsed.total)
+                    }
+                    if !docName.isEmpty {
+                        let parsed = SnifferBrowser.parseByteText(
+                            detail.hasPrefix("document-progress:")
+                                ? String(detail.dropFirst("document-progress:".count)) : "")
+                        if parsed.received > 0 || parsed.total > 0 {
+                            browser.updateTelegramDocument(received: parsed.received, total: parsed.total)
+                        }
+                    }
                     // 文件下载先在页面内整包拉取（大 IPA 要拉几分钟），拉完
                     // 才生成 blob 被 bridge 接住，期间 bridge 无状态。旧版
                     // 45 秒没等到「正在下载」就误判未开始（无限制频道
@@ -642,6 +699,11 @@ final class TelegramBackgroundDownloader {
     private func finish(success message: String?) {
         guard !finished else { return }
         finished = true
+        // 取消/超时选择等无成功文案的结束：文件任务记录一并移除，不留进行中
+        if message == nil, let browser, let id = browser.discardTelegramDocumentID() {
+            downloads?.removeExternalRecord(id)
+            browser.cancelTelegramPageDownload()
+        }
         downloads?.endTelegramActivity(finalNote: message, failed: false)
         downloads = nil
         teardown()
@@ -652,6 +714,7 @@ final class TelegramBackgroundDownloader {
     private func finish(failure message: String, url: String) {
         guard !finished else { return }
         finished = true
+        browser?.failTelegramDocument(message)
         downloads?.endTelegramActivity(finalNote: message, failed: true)
         downloads = nil
         teardown()

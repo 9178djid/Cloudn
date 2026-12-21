@@ -225,6 +225,7 @@ struct DownloadDebugView: View {
         case .hls: return "m3u8（HLS）"
         case .dash: return "音视频分轨（DASH）"
         case .torrent(let files): return files.map { "BT（选了 \($0.count) 个文件）" } ?? "BT（全部文件）"
+        case .external: return "外部喂入（Telegram 页面拉取）"
         }
     }
 

@@ -136,8 +136,28 @@ struct SnifferView: View {
         .sensoryFeedback(.success, trigger: browser.medias.isEmpty) { wasEmpty, isEmpty in wasEmpty && !isEmpty }
         .onAppear {
             // Telegram 脚本下载好的文件经这里登记进下载列表（浏览器本身不持有 DownloadStore）
-            browser.onTelegramFile = { url, name in
-                _ = try await app.downloads.importLocalFile(url, name: name, source: "Telegram", page: browser.currentURL)
+            browser.onTelegramFile = { url, name, externalID in
+                // 文件消息已先登记进列表：拉完合并进那条，不另建一条
+                if let externalID {
+                    _ = try await app.downloads.finishExternal(externalID, file: url, name: name)
+                } else {
+                    _ = try await app.downloads.importLocalFile(url, name: name, source: "Telegram", page: browser.currentURL)
+                }
+            }
+            browser.onTelegramDocumentBegin = { name, size in
+                await app.downloads.beginExternal(name: name, expectedSize: size, source: "Telegram",
+                                                  page: browser.currentURL) { [weak browser] in
+                    browser?.cancelTelegramPageDownload()
+                }
+            }
+            browser.onTelegramDocumentProgress = { id, received, total in
+                app.downloads.updateExternal(id, received: received, total: total)
+            }
+            browser.onTelegramDocumentFail = { id, message in
+                app.downloads.failExternal(id, message: message)
+            }
+            browser.onTelegramDocumentDiscard = { id in
+                app.downloads.removeExternalRecord(id)
             }
             browser.onTelegramEvent = { message, isError in app.show(message, error: isError) }
         }
@@ -488,9 +508,24 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     /// 原 t.me 消息链接（规范形式）：注入页面点击，WebK 走 InternalLinkProcessor 的
     /// processMessageLink / PRIVATE_POST，Web A 走 deepLinkParser，都带消息编号导航
     @ObservationIgnored private let telegramMessageURL: String?
-    /// 脚本下载好的临时文件交给界面登记进下载列表；抛错视为保存失败
-    @ObservationIgnored var onTelegramFile: (@MainActor (URL, String) async throws -> Void)?
+    /// 脚本下载好的临时文件交给界面登记进下载列表；抛错视为保存失败。
+    /// 第三个参数非空表示文件消息已先登记为进行中任务，拉完合并进那条
+    @ObservationIgnored var onTelegramFile: (@MainActor (URL, String, UUID?) async throws -> Void)?
     @ObservationIgnored var onTelegramEvent: (@MainActor (String, Bool) -> Void)?
+    /// 文件消息下载开始/进度/失败：owner 据此在下载列表登记进行中任务、
+    /// 回报字节进度、标失败。begin 返回任务 id（nil 表示没登记上）
+    @ObservationIgnored var onTelegramDocumentBegin: (@MainActor (String, Int64) async -> UUID?)?
+    @ObservationIgnored var onTelegramDocumentProgress: (@MainActor (UUID, Int64, Int64) -> Void)?
+    @ObservationIgnored var onTelegramDocumentFail: (@MainActor (UUID, String) -> Void)?
+    /// 取消时登记还没回来、迟到登记的任务直接移除记录（不留进行中僵尸）
+    @ObservationIgnored var onTelegramDocumentDiscard: (@MainActor (UUID) -> Void)?
+    /// 会话代次：取消/失败后递增，迟到的登记结果按代次判废并清理
+    @ObservationIgnored private var telegramDocumentGeneration = 0
+    /// 当前文件消息已登记的列表任务（同一时间只跟一条，和页面拉取一致）
+    @ObservationIgnored private(set) var telegramDocumentID: UUID?
+    @ObservationIgnored private var telegramDocumentName = ""
+    @ObservationIgnored private var telegramDocumentBeginTask: Task<UUID?, Never>?
+    @ObservationIgnored private var telegramDocumentPendingProgress: (received: Int64, total: Int64)?
     @ObservationIgnored private var telegramBlankTask: Task<Void, Never>?
     /// 程序缓存自愈已尝试次数：本会话最多两次，防循环；不设跨会话冷却，
     /// 免得第一次因没开代理失败后一小时内再也不恢复
@@ -680,6 +715,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             try? FileManager.default.removeItem(at: transfer.url)
         }
         telegramTransfers = [:]
+        failTelegramDocument("下载已中断（切换了网页版版本），请重新点文件下载")
         telegramVersionA.toggle()
         telegramBlank = false
         telegramStatus = nil
@@ -724,6 +760,35 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 } else if body["type"] as? String == "locate" {
                     // 消息定位结果只更新底部状态条，不弹 toast 打扰
                     telegramStatus = body["message"] as? String
+                } else if body["type"] as? String == "document-start" {
+                    // 手动页点文件 / stream 保存开始：先在下载列表登记进行中任务
+                    let name = Self.sanitizedFileName(body["name"] as? String ?? "")
+                    let parsed = Self.parseByteText(body["sizeText"] as? String ?? "")
+                    let size = (body["size"] as? NSNumber)?.int64Value ?? parsed.total
+                    beginTelegramDocument(name: name, size: size)
+                    if parsed.received > 0 { updateTelegramDocument(received: parsed.received, total: parsed.total) }
+                } else if body["type"] as? String == "document-progress" {
+                    let received = (body["received"] as? NSNumber)?.int64Value ?? 0
+                    let total = (body["total"] as? NSNumber)?.int64Value ?? 0
+                    updateTelegramDocument(received: received, total: total)
+                } else if body["type"] as? String == "document-progress-text" {
+                    let parsed = Self.parseByteText(body["text"] as? String ?? "")
+                    if parsed.total > 0 || parsed.received > 0 {
+                        updateTelegramDocument(received: parsed.received, total: parsed.total)
+                    }
+                } else if body["type"] as? String == "document-stopped" {
+                    // 气泡停止 downloading 且没变成 downloaded：多半是用户在页面里
+                    // 点了取消或拉取中断。已拉完保存中的不走这里（downloaded=true）
+                    if !((body["downloaded"] as? NSNumber)?.boolValue ?? false) {
+                        failTelegramDocument("下载已中断（页面里取消或连接断开），请重新点文件下载")
+                    }
+                } else if body["type"] as? String == "document-cancelled" {
+                    // 列表里取消已移除记录：只清会话，不再标失败
+                    telegramDocumentGeneration += 1
+                    telegramDocumentID = nil
+                    telegramDocumentBeginTask = nil
+                    telegramDocumentPendingProgress = nil
+                    telegramDocumentName = ""
                 } else if body["type"] as? String == "status" {
                     // 页面侧下载进度/失败（官方下载被 bridge 接住时）：底部状态 + toast，不静默
                     telegramEvent(body["message"] as? String ?? "正在下载…",
@@ -779,6 +844,142 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
 
     // MARK: Telegram 下载落盘
 
+    /// 文件消息下载开始：登记进行中任务（同名进行中不重复登记，防手动点击与
+    /// stream 保存两条路径各登记一条）。登记是异步的，进度先暂存、登记完补报。
+    func beginTelegramDocument(name: String, size: Int64) {
+        guard telegramMode, !name.isEmpty else { return }
+        if telegramDocumentID != nil || telegramDocumentBeginTask != nil {
+            if telegramDocumentName == name { return }
+            // 上一条还没结束又开始新文件：旧的按中断标失败，不留僵尸进行中
+            failTelegramDocument("下载已中断（开始了新的文件下载），请重新下载")
+        }
+        telegramDocumentName = name
+        telegramDocumentPendingProgress = nil
+        guard let onTelegramDocumentBegin else { return }
+        let generation = telegramDocumentGeneration
+        telegramDocumentBeginTask = Task { [weak self] in
+            let id = await onTelegramDocumentBegin(name, size)
+            guard let self, self.telegramDocumentGeneration == generation,
+                  self.telegramDocumentName == name else {
+                // 登记期间已被取消/失败：迟到的记录直接移除，不留僵尸进行中
+                if let id { self?.onTelegramDocumentDiscard?(id) }
+                return nil
+            }
+            self.telegramDocumentID = id
+            self.telegramDocumentBeginTask = nil
+            if let id, let pending = self.telegramDocumentPendingProgress {
+                self.onTelegramDocumentProgress?(id, pending.received, pending.total)
+            }
+            self.telegramDocumentPendingProgress = nil
+            return id
+        }
+    }
+
+    func updateTelegramDocument(received: Int64, total: Int64) {
+        if let id = telegramDocumentID {
+            onTelegramDocumentProgress?(id, received, total)
+        } else if telegramDocumentBeginTask != nil {
+            let old = telegramDocumentPendingProgress
+            telegramDocumentPendingProgress = (max(old?.received ?? 0, received),
+                                               total > 0 ? total : (old?.total ?? 0))
+        }
+    }
+
+    /// 文件消息失败/中断：列表任务标失败留记录。登记还没回来时等它回来再标，
+    /// 免得任务刚登记上就成没人管的进行中僵尸。
+    func failTelegramDocument(_ message: String) {
+        telegramDocumentGeneration += 1
+        let id = telegramDocumentID
+        let beginTask = telegramDocumentBeginTask
+        telegramDocumentID = nil
+        telegramDocumentBeginTask = nil
+        telegramDocumentPendingProgress = nil
+        telegramDocumentName = ""
+        if let id {
+            onTelegramDocumentFail?(id, message)
+        } else if let beginTask {
+            Task { [weak self] in
+                if let lateID = await beginTask.value {
+                    self?.onTelegramDocumentFail?(lateID, message)
+                }
+            }
+        }
+    }
+
+    /// 取走当前文件任务 id（拉完合并用）：等登记完成再给，取走后会话清空，
+    /// 同一文件不会被第二条落盘路径重复合并。
+    private func takeTelegramDocumentID() async -> UUID? {
+        if let beginTask = telegramDocumentBeginTask {
+            telegramDocumentID = await beginTask.value
+            telegramDocumentBeginTask = nil
+        }
+        let id = telegramDocumentID
+        telegramDocumentID = nil
+        telegramDocumentPendingProgress = nil
+        telegramDocumentName = ""
+        return id
+    }
+
+    /// 取消时取走 id（owner 移除列表记录用），不等登记
+    func discardTelegramDocumentID() -> UUID? {
+        telegramDocumentGeneration += 1
+        let id = telegramDocumentID
+        telegramDocumentID = nil
+        telegramDocumentBeginTask = nil
+        telegramDocumentPendingProgress = nil
+        telegramDocumentName = ""
+        return id
+    }
+
+    /// 真停页面里的文件拉取：abort bridge 的 stream fetch，并点正在 downloading
+    /// 的文件气泡让 WebK 取消 MTProto 拉取（WebK 点下载中的文件即取消）。
+    func cancelTelegramPageDownload() {
+        telegramDocumentGeneration += 1
+        telegramDocumentID = nil
+        telegramDocumentBeginTask = nil
+        telegramDocumentPendingProgress = nil
+        telegramDocumentName = ""
+        webView.evaluateJavaScript(
+            "window.__cloudnCancelTGDownload && window.__cloudnCancelTGDownload()", completionHandler: nil)
+    }
+
+    /// 解析气泡进度文本（"12.3 MB / 287.8 MB"、"12.3/287.8 MB"、"287.8 MB"）
+    /// 为字节数。单位按 1024 进制（WebK formatBytes 用 1024），只作进度展示，
+    /// 与真实大小差一点不影响落盘校验。
+    static func parseByteText(_ text: String) -> (received: Int64, total: Int64) {
+        let pattern = #"([0-9]+(?:[.,][0-9]+)?)\s*(B|KB|MB|GB|TB)?"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+            return (0, 0)
+        }
+        let ns = text as NSString
+        var values: [(Double, String?)] = []
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            guard let value = Double(ns.substring(with: match.range(at: 1)).replacingOccurrences(of: ",", with: ".")) else { continue }
+            let unit = match.range(at: 2).location == NSNotFound ? nil : ns.substring(with: match.range(at: 2)).uppercased()
+            values.append((value, unit))
+            if values.count == 2 { break }
+        }
+        func bytes(_ value: Double, _ unit: String?) -> Int64 {
+            let power: Double
+            switch unit {
+            case "KB": power = 1
+            case "MB": power = 2
+            case "GB": power = 3
+            case "TB": power = 4
+            default: power = 0
+            }
+            return Int64(value * pow(1024, power))
+        }
+        if values.count >= 2 {
+            // "12.3/287.8 MB"：前一个没单位时继承后一个
+            return (bytes(values[0].0, values[0].1 ?? values[1].1), bytes(values[1].0, values[1].1))
+        }
+        if let only = values.first, only.1 != nil {
+            return (0, bytes(only.0, only.1))
+        }
+        return (0, 0)
+    }
+
     /// JS bridge 回传：start（文件名/大小）→ data（base64 分片，带序号）→ end / error。
     /// 脚本在页面里把 blob 分片发回，这里顺序写临时文件，完整后登记进下载列表
     private func handleTelegramDownload(_ body: [String: Any]) {
@@ -810,6 +1011,11 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 return
             }
             do {
+                // 并行分段回传带 offset：按偏移写原生文件，不必整包进页面内存
+                // 再顺序回传；无 offset 的旧路径（blob）顺序写
+                if let offset = (body["offset"] as? NSNumber)?.int64Value, offset >= 0 {
+                    try transfer.handle?.seek(toOffset: UInt64(offset))
+                }
                 try transfer.handle?.write(contentsOf: data)
             } catch {
                 failTelegramTransfer(id, message: "保存失败：\(error.localizedDescription)")
@@ -839,8 +1045,14 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             let file = transfer.url
             let name = transfer.name
             Task { [weak self] in
+                // 文件消息已登记进行中任务时合并进那条，不另建一条；
+                // 名字对不上（媒体下载）不误合并，任务留给它自己的文件
+                var externalID: UUID?
+                if let self, self.telegramDocumentName == name || self.telegramDocumentID != nil {
+                    externalID = await self.takeTelegramDocumentID()
+                }
                 do {
-                    try await onTelegramFile(file, name)
+                    try await onTelegramFile(file, name, externalID)
                     self?.telegramEvent("\(name) 已存到下载", error: false)
                 } catch {
                     try? FileManager.default.removeItem(at: file)
@@ -859,11 +1071,14 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             try? transfer.handle?.close()
             try? FileManager.default.removeItem(at: transfer.url)
         }
+        failTelegramDocument(message)
         telegramEvent(message, error: true)
     }
 
     private func telegramEvent(_ message: String, error: Bool) {
         telegramStatus = message
+        // 页面报下载/保存失败时，已登记的文件任务一并标失败，不留进行中僵尸
+        if error, message.contains("失败") { failTelegramDocument(message) }
         onTelegramEvent?(message, error)
     }
 
@@ -1044,6 +1259,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             try? FileManager.default.removeItem(at: transfer.url)
         }
         telegramTransfers = [:]
+        failTelegramDocument("下载已中断（页面已关闭），请重新点文件下载")
         let ucc = webView.configuration.userContentController
         ucc.removeScriptMessageHandler(forName: "cloudnSniff")
         ucc.removeScriptMessageHandler(forName: "cloudnMSE")
@@ -1182,8 +1398,12 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         }
         let (file, name) = entry
         Task { [weak self] in
+            var externalID: UUID?
+            if let self, self.telegramDocumentName == name || self.telegramDocumentID != nil {
+                externalID = await self.takeTelegramDocumentID()
+            }
             do {
-                try await onTelegramFile(file, name)
+                try await onTelegramFile(file, name, externalID)
                 self?.telegramEvent("\(name) 已存到下载", error: false)
             } catch {
                 try? FileManager.default.removeItem(at: file)
@@ -1195,6 +1415,7 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         if let entry = nativeDownloads.removeValue(forKey: ObjectIdentifier(download)) {
             try? FileManager.default.removeItem(at: entry.url)
+            failTelegramDocument("保存失败：\(error.localizedDescription)")
             telegramEvent("保存失败：\(error.localizedDescription)", error: true)
         }
     }
@@ -1534,21 +1755,33 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         for (var i = 0; i < u8.length; i += step) s += String.fromCharCode.apply(null, u8.subarray(i, Math.min(u8.length, i + step)));
         return btoa(s);
       }
+      // 分片回传原生侧：start → data(带 offset，原生按偏移写文件) → end。
+      // 并行分段拉取时各段直接增量写原生文件，不必整包进页面内存再回传。
+      function bridgeStart(name, size){
+        var ctx = {id: Math.random().toString(36).slice(2) + Date.now().toString(36), seq: 0};
+        handler.postMessage({type: 'start', id: ctx.id, name: name || 'telegram-file', size: size || 0});
+        return ctx;
+      }
+      function bridgePiece(ctx, offset, u8){
+        handler.postMessage({type: 'data', id: ctx.id, seq: ctx.seq++, offset: offset, data: b64(u8)});
+      }
+      function bridgeEnd(ctx){ handler.postMessage({type: 'end', id: ctx.id}); }
+      function bridgeError(ctx, message){
+        try { handler.postMessage({type: 'error', id: ctx.id, message: message}); } catch (e) {}
+      }
       async function send(blob, name){
-        var id = Math.random().toString(36).slice(2) + Date.now().toString(36);
+        var ctx = bridgeStart(name, blob.size);
         var PIECE = 512 * 1024;
         try {
-          handler.postMessage({type: 'start', id: id, name: name || 'telegram-file', size: blob.size});
-          var seq = 0;
           for (var off = 0; off < blob.size; off += PIECE) {
             var buf = await blob.slice(off, Math.min(blob.size, off + PIECE)).arrayBuffer();
-            handler.postMessage({type: 'data', id: id, seq: seq++, data: b64(new Uint8Array(buf))});
+            bridgePiece(ctx, off, new Uint8Array(buf));
             // 让出主线程，避免大文件上千分片瞬间压满 IPC 队列
             await new Promise(function(r){ setTimeout(r, 2); });
           }
-          handler.postMessage({type: 'end', id: id});
+          bridgeEnd(ctx);
         } catch (e) {
-          try { handler.postMessage({type: 'error', id: id, message: String(e && e.message || e)}); } catch (e2) {}
+          bridgeError(ctx, String(e && e.message || e));
         }
       }
       function status(message, error){
@@ -1578,6 +1811,129 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         } catch (e) {}
         return '';
       }
+      var fetchControllers = new Map();
+      // 列表里取消：abort 正在进行的 stream 拉取，并点正在 downloading 的
+      // 文件气泡让 WebK 取消它自己的 MTProto 拉取（点下载中的文件即取消）
+      window.__cloudnCancelTGDownload = function(){
+        fetchControllers.forEach(function(c){ try { c.abort(); } catch (e) {} });
+        fetchControllers.clear();
+        fetching.clear();
+        if (docWatch) { clearInterval(docWatch); docWatch = null; }
+        try {
+          var doc = document.querySelector('.document.downloading');
+          if (doc) doc.click();
+        } catch (e) {}
+        try { handler.postMessage({type: 'document-cancelled'}); } catch (e) {}
+      };
+      function docPost(body){ try { handler.postMessage(body); } catch (e) {} }
+      // stream 地址并行分段拉取：先 Range 探第一段（4MB）拿总量，支持分段
+      // 就按连接数设置（默认 8）并行拉其余段、各段增量写原生文件；不支持
+      // 分段（200 整包）就顺序流式读、同样增量回传，不整包进内存。
+      // document 本身在 DOM 里没有 stream 地址（需要文档 id/accessHash/
+      // fileReference，只在 WebK 内部状态里），拿不到时走菜单 Download
+      // 整包路径，但列表任务与进度已先登记（见 document-start）。
+      async function fetchStreamToBridge(href, fileName, signal){
+        var PART = 4 * 1024 * 1024;
+        var PIECE = 512 * 1024;
+        var connections = Math.min(16, Math.max(1, Math.floor(Number(window.__cloudnTGConnections) || 8)));
+        var received = 0, total = 0, lastPost = 0;
+        function progress(force){
+          var now = Date.now();
+          if (!force && now - lastPost < 500) return;
+          lastPost = now;
+          docPost({type: 'document-progress', received: received, total: total});
+          status('正在下载 ' + (fileName || '文件') + ' · ' +
+            (received / 1048576).toFixed(1) + ' MB' +
+            (total > 0 ? ' / ' + (total / 1048576).toFixed(1) + ' MB' : ''));
+        }
+        function postPieces(ctx, offset, u8){
+          for (var o = 0; o < u8.length; o += PIECE) {
+            bridgePiece(ctx, offset + o, u8.subarray(o, Math.min(u8.length, o + PIECE)));
+          }
+        }
+        var first = await fetch(href, {credentials: 'include', signal: signal,
+          headers: {Range: 'bytes=0-' + (PART - 1)}});
+        if (!first.ok && first.status !== 206) throw new Error('HTTP ' + first.status);
+        if (!fileName) fileName = fileNameFromHeaders(first);
+        var range = first.headers.get('content-range') || '';
+        var m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range);
+        if (first.status === 206 && m && Number(m[1]) === 0) {
+          total = Number(m[3]);
+          var ctx = bridgeStart(fileName, total);
+          try {
+            var firstBuf = new Uint8Array(await first.arrayBuffer());
+            if (firstBuf.length !== Number(m[2]) + 1) throw new Error('分段数据不完整');
+            postPieces(ctx, 0, firstBuf);
+            received = firstBuf.length;
+            progress(true);
+            if (received < total) {
+              var offsets = [];
+              for (var o = received; o < total; o += PART) offsets.push(o);
+              var next = 0;
+              var worker = async function(){
+                while (next < offsets.length) {
+                  var offset = offsets[next++];
+                  var end = Math.min(total, offset + PART) - 1;
+                  var res = await fetch(href, {credentials: 'include', signal: signal,
+                    headers: {Range: 'bytes=' + offset + '-' + end}});
+                  if (res.status !== 206) throw new Error('服务器不再支持分段下载');
+                  var buf = new Uint8Array(await res.arrayBuffer());
+                  if (buf.length !== end - offset + 1) throw new Error('分段数据不完整');
+                  postPieces(ctx, offset, buf);
+                  received += buf.length;
+                  progress(false);
+                }
+              };
+              await Promise.all(Array.from({length: Math.min(connections, offsets.length)}, worker));
+            }
+            if (received !== total) throw new Error('文件不完整');
+            progress(true);
+            bridgeEnd(ctx);
+          } catch (e) {
+            bridgeError(ctx, String(e && e.message || e));
+            throw e;
+          }
+          return;
+        }
+        // 不支持分段：顺序流式读增量回传（第一段响应就是整包流）
+        total = Number(first.headers.get('content-length')) || 0;
+        var ctx2 = bridgeStart(fileName, total);
+        try {
+          if (!first.body || !first.body.getReader) {
+            var whole = new Uint8Array(await first.arrayBuffer());
+            postPieces(ctx2, 0, whole);
+            received = whole.length;
+          } else {
+            var reader = first.body.getReader();
+            while (true) {
+              var step = await reader.read();
+              if (step.done) break;
+              postPieces(ctx2, received, step.value);
+              received += step.value.byteLength;
+              progress(false);
+            }
+          }
+          if (!received) throw new Error('文件为空');
+          progress(true);
+          bridgeEnd(ctx2);
+        } catch (e) {
+          bridgeError(ctx2, String(e && e.message || e));
+          throw e;
+        }
+      }
+      function fileNameFromHeaders(res){
+        var fileName = '';
+        var cd = res.headers.get('content-disposition') || '';
+        cd.split(';').forEach(function(part){
+          part = part.trim();
+          if (part.indexOf('filename*=') === 0) {
+            try { fileName = decodeURIComponent(part.slice(10).replace(/^UTF-8''/i, '')); } catch (e) {}
+          } else if (part.indexOf('filename=') === 0 && !fileName) {
+            fileName = part.slice(9).replace(/^"|"$/g, '');
+          }
+        });
+        return fileName;
+      }
       function saveFromURL(href, name){
         // 合成 click 与真人点击两条拦截可能对同一次下载都触发：3 秒内同地址只存一次
         var now = Date.now();
@@ -1594,44 +1950,20 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         fetching.add(href);
         var fileName = name || streamFileName(href);
         status('正在下载 ' + (fileName || '文件') + '…');
-        fetch(href, {credentials: 'include'}).then(async function(res){
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          if (!fileName) {
-            var cd = res.headers.get('content-disposition') || '';
-            cd.split(';').forEach(function(part){
-              part = part.trim();
-              if (part.indexOf('filename*=') === 0) {
-                try { fileName = decodeURIComponent(part.slice(10).replace(/^UTF-8''/i, '')); } catch (e) {}
-              } else if (part.indexOf('filename=') === 0 && !fileName) {
-                fileName = part.slice(9).replace(/^"|"$/g, '');
-              }
-            });
-          }
-          // 流式读取并报进度：大文件（IPA 等）整包 blob 等待期间状态不变，
-          // 后台直下会误判无进度超时；有进度也让用户知道下到哪了
-          var total = Number(res.headers.get('content-length')) || 0;
-          if (!res.body || !res.body.getReader) return res.blob();
-          var reader = res.body.getReader();
-          var chunks = [], received = 0, lastStatus = 0;
-          while (true) {
-            var step = await reader.read();
-            if (step.done) break;
-            chunks.push(step.value);
-            received += step.value.byteLength;
-            if (Date.now() - lastStatus > 1000) {
-              lastStatus = Date.now();
-              status('正在下载 ' + (fileName || '文件') + ' · ' +
-                (received / 1048576).toFixed(1) + ' MB' +
-                (total > 0 ? ' / ' + (total / 1048576).toFixed(1) + ' MB' : ''));
-            }
-          }
-          return new Blob(chunks, {type: res.headers.get('content-type') || ''});
-        }).then(function(blob){
+        // 先登记进下载列表（进行中），进度随后回报；已登记同名文件时原生去重
+        if (fileName) docPost({type: 'document-start', name: fileName, size: 0});
+        var controller = new AbortController();
+        fetchControllers.set(href, controller);
+        fetchStreamToBridge(href, fileName, controller.signal).then(function(){
           fetching.delete(href);
-          if (!blob.size) throw new Error('文件为空');
-          send(blob, fileName);
+          fetchControllers.delete(href);
         }).catch(function(e){
           fetching.delete(href);
+          fetchControllers.delete(href);
+          if (e && e.name === 'AbortError') {
+            status('已取消下载', false);
+            return;
+          }
           status('下载失败：' + String(e && e.message || e) + '，请重试', true);
         });
         return true;
@@ -1684,6 +2016,11 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
           var nameEl = doc.querySelector('.document-name');
           var fileName = ((nameEl && nameEl.textContent) || '文件').replace(/\s+/g, ' ').trim().slice(0, 60);
           status('正在下载 ' + fileName + '…');
+          // 先登记进下载列表（进行中+大小），之后跟气泡进度回报字节数；
+          // 拉完 blob 落盘合并进这一条，不另建一条
+          var sizeEl0 = doc.querySelector('.document-size');
+          docPost({type: 'document-start', name: fileName,
+            sizeText: ((sizeEl0 && sizeEl0.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 60)});
           var started = Date.now(), lastText = '';
           docWatch = setInterval(function(){
             var sizeEl = doc.querySelector('.document-size');
@@ -1693,11 +2030,13 @@ final class SnifferBrowser: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             if (downloading && text && text !== lastText) {
               lastText = text;
               status('正在下载 ' + fileName + ' · ' + text);
+              docPost({type: 'document-progress-text', text: text});
             }
             if ((!downloading && Date.now() - started > 5000) || Date.now() - started > 1800000) {
               clearInterval(docWatch);
               docWatch = null;
               if (downloaded) status(fileName + ' 已拉取完成，正在保存…');
+              else docPost({type: 'document-stopped', downloaded: false});
             }
           }, 1000);
         } catch (err) {}

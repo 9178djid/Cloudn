@@ -10,6 +10,10 @@ public enum DownloadKind: Codable, Sendable, Hashable {
     case dash(audioURL: String)
     /// BT（url 为磁力链接）：files 为选中的文件序号，nil 表示全部
     case torrent(files: [Int]?)
+    /// 外部喂入（Telegram 网页版在页面里拉取、经 bridge 回传）：引擎只登记
+    /// 任务与进度、不自己下载，url 记来源页面。暂停/继续对它没有意义，
+    /// 列表里只能取消（真停页面里的拉取）或删除；失败后回来源页面重试。
+    case external
 }
 
 /// 下载完成后要交还给网盘解析器清理的令牌
@@ -227,6 +231,9 @@ public struct DownloadItem: Codable, Identifiable, Sendable, Hashable {
     }
 
     public var displayName: String { request.fileName }
+
+    /// 外部喂入任务（Telegram 文件）：引擎不下载它，进度由页面回报
+    public var isExternal: Bool { request.kind == .external }
 
     /// 0...1；未知总大小返回 nil
     public var fraction: Double? {

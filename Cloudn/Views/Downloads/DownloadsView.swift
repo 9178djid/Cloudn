@@ -130,6 +130,12 @@ struct DownloadsView: View {
 
     /// 右滑：下载中给「暂停」，暂停 / 失败给「继续」，已完成没有（不注册空的右滑，免得出现错位的按钮）
     private func leadingAction(_ item: DownloadItem) -> SwipeAction.Item? {
+        if item.isExternal {
+            // 外部任务右滑是取消（真停页面拉取），不叫暂停
+            return item.status.isActive
+                ? SwipeAction.Item(title: "取消", glyph: .close, tint: Color.swipeDestructive) { app.downloads.pause(item) }
+                : nil
+        }
         if item.status.isActive {
             return SwipeAction.Item(title: "暂停", glyph: .pause, tint: Color.swipeNeutral) { app.downloads.pause(item) }
         }
@@ -487,9 +493,12 @@ struct DownloadsView: View {
                 return
             }
             if url.hasDirectoryPath || Self.isDirectory(url) { Self.revealInFiles(url) } else { previewURL = url }
-        case .running, .queued: app.downloads.pause(item)
+        case .running, .queued:
+            // 外部任务点整行不取消（防误触停掉大文件）：取消走行尾键/右滑/长按菜单
+            if !item.isExternal { app.downloads.pause(item) }
         case .failed where item.needsFreshLink: refresh(item)
-        case .paused, .failed: app.downloads.resume(item)
+        case .paused, .failed:
+            if !item.isExternal { app.downloads.resume(item) }
         case .merging: break
         }
     }
@@ -512,6 +521,11 @@ struct DownloadsView: View {
                     }
                 } label: { Label(facts.isLivePhoto ? "保存为实况照片" : "保存到相册", glyph: .image) }
             }
+        } else if item.isExternal {
+            if item.status.isActive {
+                Button(role: .destructive) { app.downloads.pause(item) } label: { Label("取消下载", glyph: .close) }
+            }
+            // 失败/中断的外部任务没有继续：回 Telegram 页面重新点文件下载
         } else {
             if item.status.isActive {
                 Button { app.downloads.pause(item) } label: { Label("暂停", glyph: .pause) }
@@ -899,11 +913,12 @@ struct DownloadRow: View {
         case .running:
             let eta = item.totalBytes > item.receivedBytes && item.speed > 0
                 ? " · " + Humanize.eta(Double(item.totalBytes - item.receivedBytes) / item.speed) : ""
+            if item.isExternal { return "Telegram 下载中 " + ByteFormat.speed(item.speed) + eta }
             if item.backgrounded { return "后台下载中 " + ByteFormat.speed(item.speed) }
             if item.segmentsTotal > 0 { return "分片 \(item.segmentsDone)/\(item.segmentsTotal)" }
             if case .dash = item.request.kind { return (item.phase == 0 ? "视频轨 " : "音轨 ") + ByteFormat.speed(item.speed) }
             return ByteFormat.speed(item.speed) + eta
-        case .paused: return "已暂停"
+        case .paused: return item.isExternal ? "已中断" : "已暂停"
         case .merging: return "合并中"
         case .failed: return "失败"
         case .completed: return item.finishedAt.map { $0.formatted(.relative(presentation: .named)) } ?? "已完成"
