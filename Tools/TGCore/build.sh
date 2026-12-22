@@ -29,9 +29,14 @@ fi
 echo "静态库：$STATIC_LIB"
 file "$STATIC_LIB"
 lipo -info "$STATIC_LIB"
+# 先把 nm 输出落文件再 grep：静态库有几千个对象，nm 输出很长，
+# 直接 `nm | grep -q` 时 grep 命中即退出，nm 吃 SIGPIPE，
+# 在 set -o pipefail 下整条管道被判失败，符号明明在也会误报缺少。
+nm "$STATIC_LIB" > "$WORK/static-nm.txt" 2>/dev/null || true
 for symbol in _td_create_client_id _td_send _td_receive _td_execute; do
-  if ! nm "$STATIC_LIB" 2>/dev/null | grep -q " T $symbol\$"; then
+  if ! grep -q " T $symbol\$" "$WORK/static-nm.txt"; then
     echo "::error::静态库里缺少符号 $symbol"
+    grep -E "td_(create_client_id|send|receive|execute)" "$WORK/static-nm.txt" | head -20 || true
     exit 1
   fi
 done
@@ -60,15 +65,16 @@ lipo -info "$OUT"
 echo "-- 依赖 --"
 otool -L "$OUT"
 echo "-- 导出符号 --"
-nm -gU "$OUT"
+nm -gU "$OUT" > "$WORK/dylib-nm.txt"
+cat "$WORK/dylib-nm.txt"
 for symbol in _td_create_client_id _td_send _td_receive _td_execute _cloudn_tgcore_version; do
-  if ! nm -gU "$OUT" | grep -q " T $symbol\$"; then
+  if ! grep -q " T $symbol\$" "$WORK/dylib-nm.txt"; then
     echo "::error::dylib 缺少导出符号 $symbol"
     exit 1
   fi
 done
 # 只允许导出清单里的符号，多一个都说明 exported_symbols_list 没生效
-EXTRA="$(nm -gU "$OUT" | awk '{print $NF}' | grep -v -F -x -f "$SCRIPT_DIR/exported_symbols.txt" || true)"
+EXTRA="$(awk '{print $NF}' "$WORK/dylib-nm.txt" | grep -v -F -x -f "$SCRIPT_DIR/exported_symbols.txt" || true)"
 if [ -n "$EXTRA" ]; then
   echo "::error::dylib 导出了清单外的符号：$EXTRA"
   exit 1
