@@ -133,7 +133,7 @@ final class TelegramBackgroundDownloader {
     }
 
     private var docDiagSuffix: String {
-        lastDocDiag.isEmpty ? "" : "（诊断：\(lastDocDiag.prefix(120))）"
+        lastDocDiag.isEmpty ? "" : "（诊断：\(lastDocDiag.prefix(220))）"
     }
 
     func start(url: String, downloads: DownloadStore, show: @escaping (String, Bool) -> Void) {
@@ -1339,12 +1339,27 @@ final class TelegramBackgroundDownloader {
                   try {
                     var managers = (window.rootScope && window.rootScope.managers) ||
                       window.managers || null;
-                    var dl = (managers && managers.appDownloadManager) ||
-                      window.appDownloadManager || null;
+                    // tweb 源码核实：appDownloadManager 不是 worker manager
+                    // （createManagers 里没有），是标签页单例、经
+                    // MOUNT_CLASS_TO 挂 window。managers 是 worker 代理，
+                    // 任意属性都返回函数，managers.appDownloadManager 是
+                    // 假的——v1.4.28 优先取它，调用发去 worker 报
+                    // undefined is not an object。真单例有自有属性
+                    // （downloads/progress），代理对象没有，据此校验。
+                    function realDl(cand){
+                      return !!(cand && typeof cand.downloadToDisc === 'function' &&
+                        Object.prototype.hasOwnProperty.call(cand, 'downloads'));
+                    }
+                    var dl = realDl(window.appDownloadManager) ?
+                      window.appDownloadManager :
+                      (realDl(managers && managers.appDownloadManager) ?
+                        managers.appDownloadManager : null);
                     var mm = (managers && managers.appMessagesManager) ||
                       window.appMessagesManager || null;
                     trail('int:' + (window.rootScope ? 'root' : '-') +
-                      (managers ? '+mgr' : '') + (dl ? '+dl' : '') + (mm ? '+mm' : ''));
+                      (managers ? '+mgr' : '') +
+                      (dl ? '+dl:' + (dl === window.appDownloadManager ? 'win' : 'mgr') : '') +
+                      (mm ? '+mm' : ''));
                     if (!dl || !mm) { S.docInternal = 'nomgr'; return; }
                     var peerEl = bubble && bubble.closest ?
                       bubble.closest('[data-peer-id]') : null;
@@ -1371,31 +1386,57 @@ final class TelegramBackgroundDownloader {
                     if (!message) { trail('msg:无'); S.docInternal = 'nomsg'; return; }
                     var media = message.media;
                     var doc = media.document || media;
-                    trail('msg:有 media:' + String(media._ || media.type || '?').slice(0, 16));
+                    // 轨迹记键名：message/media/doc 结构一次说清
+                    function keysOf(o){
+                      try { return Object.keys(o || {}).slice(0, 14).join(','); }
+                      catch (e) { return '?'; }
+                    }
+                    trail('msg:[' + keysOf(message) + ']');
+                    trail('media:' + String(media._ || media.type || '?').slice(0, 20) +
+                      ' doc:[' + keysOf(doc) + ']');
                     if (!doc || !(doc.id || doc.file_name || doc.mime_type)) {
                       S.docInternal = 'nomedia'; return;
                     }
+                    // tweb 签名：downloadToDisc({media: document})，且
+                    // media._ 必须 === 'document'，否则按 photo 走
+                    // media.sizes.slice() 抛 undefined。worker 代理回传
+                    // 的 doc 可能丢 _/派生字段，浅拷贝后补齐再调，
+                    // 不污染原对象、冻结对象也不抛。
+                    doc = Object.assign({}, doc);
+                    if (doc._ !== 'document') doc._ = 'document';
+                    if (!doc.attributes) doc.attributes = [];
+                    if (!doc.pFlags) doc.pFlags = {};
+                    if (!doc.mime_type) doc.mime_type = 'application/octet-stream';
+                    if (!doc.file_name) {
+                      for (var ai = 0; ai < doc.attributes.length; ai++) {
+                        var at = doc.attributes[ai];
+                        if (at && at._ === 'documentAttributeFilename' && at.file_name) {
+                          doc.file_name = at.file_name; break;
+                        }
+                      }
+                    }
                     var calls = [
                       ['downloadToDisc', {media: doc}],
-                      ['downloadToDisc', doc],
-                      ['downloadMedia', {media: doc}],
-                      ['download', {media: doc}]
+                      ['downloadMedia', {media: doc}]
                     ];
                     for (var ci = 0; ci < calls.length; ci++) {
                       var fn = dl[calls[ci][0]];
                       if (typeof fn !== 'function') continue;
                       try {
+                        trail('call:' + calls[ci][0] + '({media:[' +
+                          keysOf(calls[ci][1].media) + ']})');
                         var res = fn.call(dl, calls[ci][1]);
                         if (res && typeof res.catch === 'function') {
                           res.catch(function(e){
-                            trail('call-err:' + String(e && e.message || e).slice(0, 24));
+                            trail('call-err:' + String(e && e.message || e).slice(0, 32));
+                            if (S.docInternal === 'called') S.docInternal = 'callerr';
                           });
                         }
-                        trail('call:' + calls[ci][0]);
                         S.docInternal = 'called';
                         return;
                       } catch (e) {
-                        trail('call-err:' + calls[ci][0]);
+                        trail('call-err:' + calls[ci][0] + ':' +
+                          String(e && e.message || e).slice(0, 24));
                       }
                     }
                     S.docInternal = 'nocall';
