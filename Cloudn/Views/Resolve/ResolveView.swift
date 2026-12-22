@@ -842,10 +842,19 @@ struct ResolveView: View {
             torrentTarget = TorrentTarget(magnet: magnet)
         case .direct(let url):
             if SnifferBrowser.isTelegramMessageLink(url) {
-                // 不打开 Telegram 页面：隐藏网页版后台自动下载，进度在下载列表顶部
+                // 不打开 Telegram 页面：装了原生核心且填了 api 凭据时优先原生下载
+                // （未登录会在原生层回退），否则隐藏网页版后台自动下载；
+                // 两条路线的进度都在下载列表顶部
                 app.bookmarks.record(title: url, text: input, source: "Telegram")
-                app.telegramBackground.start(url: url, downloads: app.downloads) { message, isError in
+                let nativeHandled = app.telegramNative.start(
+                    url: url, downloads: app.downloads, settings: app.settings
+                ) { message, isError in
                     app.show(message, error: isError)
+                }
+                if !nativeHandled {
+                    app.telegramBackground.start(url: url, downloads: app.downloads) { message, isError in
+                        app.show(message, error: isError)
+                    }
                 }
                 input = ""
                 app.selectedTab = .downloads

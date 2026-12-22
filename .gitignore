@@ -14,3 +14,7 @@ __pycache__/
 # 截图工作流写进 wip-shots 分支的预览图（不进 main）
 preview/
 /xtool/
+
+# TG 核心构建产物（走 Release 附件，不进仓库）
+tgcore-out/
+*.dylib

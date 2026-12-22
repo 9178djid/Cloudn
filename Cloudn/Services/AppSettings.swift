@@ -133,6 +133,27 @@ final class AppSettings {
     var proxyPort: Int {
         didSet { defaults.set(proxyPort, forKey: "proxyPort"); applyProxy() }
     }
+    /// Telegram 原生核心（可选 dylib）：注入且登录后优先原生下载，关闭则始终走网页版
+    var telegramNativeEnabled: Bool {
+        didSet { defaults.set(telegramNativeEnabled, forKey: "telegramNativeEnabled") }
+    }
+    /// 用户自己在 my.telegram.org 申请的 api_id（只存本机，绝不写进代码 / 仓库）
+    var telegramAPIID: String {
+        didSet { defaults.set(telegramAPIID, forKey: "telegramAPIID") }
+    }
+    /// 用户自己的 api_hash（存钥匙串，同 GitHub Token 的待遇）
+    var telegramAPIHash: String {
+        didSet {
+            if telegramAPIHash.isEmpty { Keychain.delete("telegram.apiHash") }
+            else { Keychain.write("telegram.apiHash", Data(telegramAPIHash.utf8)) }
+        }
+    }
+
+    /// api_id / api_hash 都填了且格式对（api_id 是正整数）
+    var hasTelegramAPICredentials: Bool {
+        (Int(telegramAPIID.trimmingCharacters(in: .whitespaces)) ?? 0) > 0
+            && !telegramAPIHash.trimmingCharacters(in: .whitespaces).isEmpty
+    }
 
     /// 下载引擎在后台线程读取，这里维护一份线程安全快照
     @ObservationIgnored let snapshot = SettingsSnapshot()
@@ -150,7 +171,8 @@ final class AppSettings {
             "autoCheckUpdates": true,
             "liveActivity": true,
             "useExtraTrackers": true,
-            "proxyPort": 7890
+            "proxyPort": 7890,
+            "telegramNativeEnabled": true
         ])
         maxConcurrentTasks = min(5, max(1, defaults.integer(forKey: "maxConcurrentTasks")))
         retryCount = min(10, max(0, defaults.integer(forKey: "retryCount")))
@@ -182,6 +204,9 @@ final class AppSettings {
         proxyKind = NetworkProxy.Kind(rawValue: defaults.string(forKey: "proxyKind") ?? "") ?? .http
         proxyHost = defaults.string(forKey: "proxyHost") ?? ""
         proxyPort = min(65535, max(1, defaults.integer(forKey: "proxyPort")))
+        telegramNativeEnabled = defaults.bool(forKey: "telegramNativeEnabled")
+        telegramAPIID = defaults.string(forKey: "telegramAPIID") ?? ""
+        telegramAPIHash = Keychain.read("telegram.apiHash").map { String(decoding: $0, as: UTF8.self) } ?? ""
         resolverOptions.directFirst = directFirst
         publish()
         applyProxy()

@@ -44,6 +44,8 @@ final class AppModel {
     var batchJobs: [BatchJob] = []
     /// Telegram 消息链接后台直下（隐藏网页版自动下载，不打开页面）
     let telegramBackground = TelegramBackgroundDownloader()
+    /// Telegram 原生下载（可选 dylib 核心；未注入 / 未登录时回退上面的网页版）
+    let telegramNative = TelegramNativeDownloader()
 
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     /// 后台时间快用完前提前暂停前台任务的计时
@@ -116,6 +118,10 @@ final class AppModel {
         let settings = self.settings
         downloads.exportedURL = { settings.exportedFileURL($0) }
         uploads.onMessage = { [weak self] message, isError in self?.show(message, error: isError) }
+        // 原生核心未登录时回退网页版后台直下（同一条链接只走一条路线）
+        telegramNative.webFallback = { [weak self] url, downloads, show in
+            self?.telegramBackground.start(url: url, downloads: downloads, show: show)
+        }
     }
 
     /// 下载失败：像是直链过期（403 / 404 / 410 / 412）且能重新取链的，自动换链继续一次；仍失败才通知

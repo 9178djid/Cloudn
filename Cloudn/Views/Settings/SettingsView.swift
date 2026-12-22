@@ -17,6 +17,8 @@ struct SettingsView: View {
     @State private var showingLayout = false
     /// 诊断日志文件：进入页面时查一次，不在每次刷新界面（拨动开关）时访问磁盘
     @State private var logFile: URL?
+    /// TG 核心状态：进入页面时探测一次（首次 dlopen 不放在界面刷新路径上）
+    @State private var tgCoreStatus: TGCoreLoader.Status = .notInstalled
 
     var body: some View {
         @Bindable var settings = app.settings
@@ -53,6 +55,20 @@ struct SettingsView: View {
                         Text("解析")
                     } footer: {
                         Text("夸克免转存：先直接取链，失败再临时转存；关闭则总是先转存，下载后自动删除。多账号下载：同一网盘登录多个账号时，批量下载按文件轮换账号；多源分片会让大文件同时用各账号的直链下载。夸克 / UC 口令需发给第三方「\(QuarkKouling.serviceName)」换取分享 ID（只发口令文字），关闭后每次使用前询问。")
+                    }
+
+                    Section {
+                        NavigationLink {
+                            TelegramCoreSettingsView()
+                        } label: {
+                            LabeledContent("Telegram 原生核心") {
+                                Text(tgCoreStatus.title).foregroundStyle(Color.ink2)
+                            }
+                        }
+                    } header: {
+                        Text("Telegram")
+                    } footer: {
+                        Text("可选核心：下载 dylib 并在签名时注入后，Telegram 文件走原生多连接下载；不注入则走网页版。")
                     }
 
                     Section {
@@ -204,6 +220,7 @@ struct SettingsView: View {
             if let url = urls.first { app.settings.setExportFolder(url) }
         }
         .task {
+            tgCoreStatus = TGCoreLoader.probe()
             if let log = Log.fileURL, FileManager.default.fileExists(atPath: log.path) { logFile = log }
             let size = await WebCache.estimatedSize()
             await MainActor.run { webCacheSize = size }
@@ -506,6 +523,10 @@ struct LicenseView: View {
                 各平台名称与标识归其所有者，仅用于标明来源。
 
                 标题字体为思源宋体（Noto Serif SC，SIL Open Font License 1.1）的子集，许可文本随应用一同分发。
+
+                可选的 Telegram 原生核心（CloudnTGCore.dylib，不随应用分发、由用户自行注入）\
+                基于 TDLib（https://github.com/tdlib/td，Boost Software License 1.0），\
+                经 Swiftgram/TDLibFramework 构建，其中包含 OpenSSL（Apache License 2.0）。
 
                 本程序不提供任何担保。详见源代码仓库中的 LICENSE 文件或 https://www.gnu.org/licenses/agpl-3.0.html。
                 """)
