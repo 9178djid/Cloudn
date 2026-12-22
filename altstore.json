@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.29",
+          "buildVersion": "42",
+          "date": "2026-12-22T03:58:57Z",
+          "localizedDescription": "Telegram 文件后台直下内部下载修复（v1.4.28 轨迹：downloadToDisc 调用了但报 undefined is not an object）：\n\n- 查 tweb 源码确认：appDownloadManager 不是 worker manager（createManagers 里没有），是标签页单例、挂在 window 上；rootScope.managers 是 worker 代理，任意属性都返回函数，上一版优先取 managers.appDownloadManager 拿到的是假的，调用发去 worker 就报错。现在优先取 window 上的真单例，并用自有属性校验，代理对象不再误认。\n- 按真实签名 downloadToDisc({media: document}) 调用，并补齐 document 字段：_ 必须为 document（否则按 photo 走 sizes 抛 undefined）、attributes、pFlags、mime_type、file_name（从文件名属性取）。\n- 诊断轨迹加键名清单（message/media/document/入参）和下载管理器来源（win/mgr），失败一次说清结构；异步报错后快速转菜单兜底，不再干等。\n- 菜单长按、子元素点击兜底保留；断点续传、相册勾选、灵动岛、后台保活、直链文件名支持行为不变。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.29/Cloudn-v1.4.29.ipa",
+          "size": 9312704,
+          "sha256": "a22259fb19557a243508decd5e6f25a76cc76e53fb787a2e92cdfd4eedecb42e",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.28",
           "buildVersion": "41",
           "date": "2026-12-21T13:50:32Z",
