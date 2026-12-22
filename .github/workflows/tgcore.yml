@@ -1,0 +1,54 @@
+name: TG Core
+
+# 构建可选的 Telegram 原生核心 CloudnTGCore.dylib（TDLib 静态库重链接）。
+# 只手动触发：产出 artifact；填了 release_tag 时再把 dylib + SHA-256
+# 附到那个已存在的 Release 上（应用内「下载 TG 核心」从 Releases 里找它）。
+# 接口不变时旧 dylib 跨 App 版本复用，不需要每个版本都重跑。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tdlib_tag:
+        description: "Swiftgram/TDLibFramework 的 release tag"
+        required: true
+        default: "1.8.71-96f502d3"
+      tdlib_zip_sha256:
+        description: "TDLibFramework.zip 的 SHA-256（换 tag 时同步改，留空不校验）"
+        required: false
+        default: "f5e7e8f6345ede186ceaf7881cc4f06955d3344e819e76f4179a142d2a7eb131"
+      release_tag:
+        description: "附到哪个已有 Release（如 v1.4.30）；留空只产 artifact"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  tgcore:
+    name: Build CloudnTGCore.dylib
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build dylib
+        env:
+          TDLIB_ZIP_SHA256: ${{ inputs.tdlib_zip_sha256 }}
+        run: bash Tools/TGCore/build.sh "${{ inputs.tdlib_tag }}" tgcore-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CloudnTGCore
+          path: |
+            tgcore-out/CloudnTGCore.dylib
+            tgcore-out/CloudnTGCore.dylib.sha256
+            tgcore-out/CloudnTGCore-LICENSES.md
+          if-no-files-found: error
+      - name: Attach to release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" \
+            tgcore-out/CloudnTGCore.dylib \
+            tgcore-out/CloudnTGCore.dylib.sha256 \
+            tgcore-out/CloudnTGCore-LICENSES.md \
+            --clobber
