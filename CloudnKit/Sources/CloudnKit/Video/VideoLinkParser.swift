@@ -241,3 +241,31 @@ public enum DetectedInput: Sendable, Equatable {
         return nil
     }
 }
+
+/// 多行直链批量入队：逐行识别，只收直链（含 #filename= 命名尾巴，原样保留）。
+/// 任一行识别成分享/视频/GitHub/磁力时整批放弃（返回 nil），走原有单条流程，不劫持；
+/// 识别不出的行记下行号单独提示，不影响其他行。单行输入返回 nil，行为与原来一致。
+public struct DirectLinkBatch: Sendable, Equatable {
+    public let links: [String]
+    /// 无法识别的行号（1 起）
+    public let failedLines: [Int]
+
+    public static func parse(_ text: String) -> DirectLinkBatch? {
+        let lines = text.components(separatedBy: .newlines)
+        var links: [String] = []
+        var failed: [Int] = []
+        var nonEmpty = 0
+        for (index, raw) in lines.enumerated() {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            nonEmpty += 1
+            switch DetectedInput.detect(line) {
+            case .direct(let url): links.append(url)
+            case nil: failed.append(index + 1)
+            default: return nil
+            }
+        }
+        guard nonEmpty > 1, !links.isEmpty else { return nil }
+        return DirectLinkBatch(links: links, failedLines: failed)
+    }
+}

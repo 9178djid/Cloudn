@@ -89,6 +89,26 @@ final class LinkParserTests: XCTestCase {
         XCTAssertEqual(evil.fileName, "_.._evil.zip")
     }
 
+    func testDirectLinkBatch() {
+        // 多行直链：逐行识别，#filename= 尾巴原样保留
+        let batch = DirectLinkBatch.parse("""
+        https://car-er.kuwo.cn/x/F1.flac#filename=%E5%91%A8%E6%9D%B0%E4%BC%A6%20-%20%E6%99%B4%E5%A4%A9.flac
+        https://example.com/a.mp3#filename=A%20-%20B.mp3
+
+        不是链接的一行
+        https://example.com/c.zip
+        """)
+        XCTAssertEqual(batch?.links.count, 3)
+        XCTAssertTrue(batch?.links.first?.hasSuffix("#filename=%E5%91%A8%E6%9D%B0%E4%BC%A6%20-%20%E6%99%B4%E5%A4%A9.flac") == true)
+        XCTAssertEqual(batch?.failedLines, [4])
+        // 单行不走批量（行为不回归）
+        XCTAssertNil(DirectLinkBatch.parse("https://example.com/a.mp3"))
+        // 含分享链接行时整批放弃，走原流程
+        XCTAssertNil(DirectLinkBatch.parse("https://example.com/a.mp3\nhttps://pan.quark.cn/s/abc123"))
+        // 全是无法识别的行：不批量
+        XCTAssertNil(DirectLinkBatch.parse("第一行\n第二行"))
+    }
+
     func testJSON() {
         let j = JSON(text: #"{"a":{"b":[1,"2",null]},"n":null,"t":true,"big":1234567890123}"#)!
         XCTAssertEqual(j["a"]["b"][0].int, 1)

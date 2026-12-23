@@ -62,7 +62,7 @@ struct ResolveView: View {
     private var isKouling: Bool { isXunleiKouling || isQuarkKouling }
     /// 夸克 / UC 口令要发给第三方服务解析：没开总是允许时先问
     @State private var askingKoulingConsent = false
-    private var canSubmit: Bool { detected != nil || isKouling }
+    private var canSubmit: Bool { detected != nil || isKouling || detection.directBatch != nil }
     /// 一次粘贴了多个视频链接：批量解析下载（只有识别成视频时才找）
     private var batchLinks: [String] { detection.batchLinks }
 
@@ -206,6 +206,7 @@ struct ResolveView: View {
 
     /// 识别结果变化时触发一次轻触感
     private var detectionKey: String {
+        if let batch = detection.directBatch { return "db\(batch.links.count)" }
         switch detected {
         case .share(let s): return "s." + s.platform.rawValue
         case .video(let v): return "v." + v.platform.rawValue
@@ -329,6 +330,7 @@ struct ResolveView: View {
     }
 
     private var submitLabel: String {
+        if detection.directBatch != nil { return "批量加入下载" }
         if case .direct = detected { return "加入下载" }
         if case .github(.file) = detected { return "加入下载" }
         return "开始解析"
@@ -442,6 +444,11 @@ struct ResolveView: View {
     }
 
     private var detectionText: String {
+        if let batch = detection.directBatch {
+            var text = "识别到 \(batch.links.count) 条直链 · 批量加入下载"
+            if !batch.failedLines.isEmpty { text += " · \(batch.failedLines.count) 行无法识别" }
+            return text
+        }
         switch detected {
         case .share(let s): return s.platform.displayName
         case .video(let v):
@@ -766,6 +773,20 @@ struct ResolveView: View {
     private func submit() {
         focused = false
         editingPwd = false
+        // 多行直链：逐条入队，失败行单独提示（行号），不影响其他行
+        if let batch = detection.directBatch {
+            cancelWork()
+            for url in batch.links { enqueueDirect(url, notify: false) }
+            input = ""
+            if batch.failedLines.isEmpty {
+                app.show("已加入 \(batch.links.count) 条下载")
+            } else {
+                let shown = batch.failedLines.prefix(5).map(String.init).joined(separator: "、")
+                let more = batch.failedLines.count > 5 ? " 等" : ""
+                app.show("已加入 \(batch.links.count) 条下载；第 \(shown)\(more) 行无法识别，已跳过", error: true)
+            }
+            return
+        }
         guard let detected else {
             if isKouling { resolveKouling() }
             return
@@ -902,7 +923,7 @@ struct ResolveView: View {
         return text.contains("<html") || text.contains("<!doctype html") || text.contains("<head")
     }
 
-    private func enqueueDirect(_ url: String) {
+    private func enqueueDirect(_ url: String, notify: Bool = true) {
         // 直链尾巴带 #filename= 时用它命名（酷我乱码文件名靠这个），下载前摘掉尾巴
         let (cleanURL, hintedName) = FileNames.directLink(url)
         let name = hintedName ?? URL(string: cleanURL).map { u -> String in
@@ -913,8 +934,10 @@ struct ResolveView: View {
         app.downloads.enqueue(DownloadRequest(url: cleanURL, headers: ["User-Agent": VideoHTTP.uaChrome],
                                               fileName: kind == .hls ? (name as NSString).deletingPathExtension + ".mp4" : name,
                                               kind: kind, source: "直链"))
-        app.show("已加入下载")
-        input = ""
+        if notify {
+            app.show("已加入下载")
+            input = ""
+        }
     }
 
     /// 后台执行一次解析；发送键变成可取消的进度环
@@ -1085,6 +1108,8 @@ private struct InputDetection {
     let quark: Bool
     /// 识别成视频时，文本里所有视频链接（去重）
     let batchLinks: [String]
+    /// 多行直链批量入队（单行或含分享/视频行时为 nil，走原流程）
+    let directBatch: DirectLinkBatch?
 
     @MainActor init(_ text: String) {
         let detected = DetectedInput.detect(text)
@@ -1092,6 +1117,7 @@ private struct InputDetection {
         xunlei = detected == nil && XunleiKouling.looksLikeKouling(text)
         quark = detected == nil && QuarkKouling.extract(text) != nil
         if case .video = detected { batchLinks = ResolveView.videoLinks(in: text) } else { batchLinks = [] }
+        directBatch = DirectLinkBatch.parse(text)
     }
 }
 
