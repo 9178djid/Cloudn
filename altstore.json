@@ -26,6 +26,16 @@
       ],
       "versions": [
         {
+          "version": "1.4.31",
+          "buildVersion": "44",
+          "date": "2026-12-23T13:19:31Z",
+          "localizedDescription": "多行直链批量入队：\n\n- 粘贴多行文本时逐行识别直链、逐条加入下载队列（一次最多可粘贴上百条，如音乐脚本一次复制的歌单直链）；每行尾巴上的 #filename=歌手 - 歌名 命名继续生效，下载文件按它命名。\n- 识别失败的行单独提示行号并跳过，不影响其他行入队；识别行显示识别到的直链条数与无法识别的行数。\n- 单行粘贴行为不变；多行里混有网盘分享、视频等链接时仍走原来的单条解析流程，不会被批量直链劫持。",
+          "downloadURL": "https://github.com/mengangs/Cloudn/releases/download/v1.4.31/Cloudn-v1.4.31.ipa",
+          "size": 9443672,
+          "sha256": "1218087c5d3c331eb473cea1a2fafbf4ea5127f1d77084703747df340ccc2340",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "1.4.30",
           "buildVersion": "43",
           "date": "2026-12-22T06:41:54Z",
