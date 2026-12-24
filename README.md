@@ -19,7 +19,12 @@
 
 开源免费 · 无广告 · 无服务器 · 所有解析在手机本地完成
 
-> **这是融合版 fork**，原版：[mengangs/Cloudn](https://github.com/mengangs/Cloudn)。与原版的区别只有一处：**新增 Telegram 下载**——粘贴 t.me 链接走网页嗅探时，打开 Telegram 网页版并注入 [Telegram-Media-Downloader](https://github.com/Neet-Nestor/Telegram-Media-Downloader) 脚本，限制保存的图片/视频也能下载，文件存入下载列表（需登录 Telegram 网页版，官方站扫码）。其余功能与原版一致。
+> **这是融合版 fork**，原版：[mengangs/Cloudn](https://github.com/mengangs/Cloudn)。与原版的区别只有一处：**新增 Telegram 下载**，两种方式任选：
+>
+> - **网页版（开箱即用）**：粘贴 t.me 链接，打开 Telegram 网页版并注入 [Telegram-Media-Downloader](https://github.com/Neet-Nestor/Telegram-Media-Downloader) 脚本，限制保存的图片/视频也能下载，文件存入下载列表（需登录 Telegram 网页版，官方站扫码）。
+> - **原生 TG 核心（可选，速度更快）**：网页版下载速度受限（实测约 600KB/s）。想要原生协议的速度，可以下载可选核心 [CloudnTGCore.dylib](https://github.com/9178djid/Cloudn/releases/download/v1.4.30/CloudnTGCore.dylib)（基于官方 [TDLib](https://github.com/tdlib/td)，[校验文件](https://github.com/9178djid/Cloudn/releases/download/v1.4.30/CloudnTGCore.dylib.sha256)），签名时在全能签「添加第三方库」里注入到 Frameworks/，再到 App 设置里填入自己在 [my.telegram.org](https://my.telegram.org) 申请的 api_id / api_hash 即可。不注入零增重、功能自动回退网页版。
+>
+> 其余功能与原版一致。
 
 
 [**下载最新版**](https://github.com/9178djid/Cloudn/releases/latest) · [支持的平台](#支持的平台) · [功能一览](#功能一览) · [常见问题](#常见问题)
